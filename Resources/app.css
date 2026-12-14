@@ -184,10 +184,48 @@ header button {
   background: currentColor;
   flex: none;
 }
-#link { max-width: min(200px, 25vw); }
+#link {
+  order: 1;
+  min-width: 30px;
+  max-width: min(220px, 26vw);
+}
 #link.live {
-  background: #e14d6325;
-  color: #ff718a;
+  background: #113e30;
+  color: #aaf6cd;
+  box-shadow: inset 0 0 0 1px #43d99055;
+}
+#link.live:hover {
+  background: #18503d;
+}
+#link.live svg {
+  width: 19px;
+  height: 19px;
+  stroke-width: 2.4;
+  color: #62f3a5;
+}
+#link.viewing::after {
+  content: '';
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #62f3a5;
+}
+.card.link [hidden] {
+  display: none;
+}
+.card.link p {
+  overflow-wrap: anywhere;
+}
+.card.link .code-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.card.link .link-actions {
+  flex-wrap: wrap;
+  gap: 7px;
 }
 #screen {
   position: absolute;

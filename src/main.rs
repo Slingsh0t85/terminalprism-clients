@@ -131,6 +131,7 @@ impl App {
         let settings = fs::read(&path)
             .ok()
             .and_then(|v| serde_json::from_slice(&v).ok())
+            .filter(|data| !workspace::has_credentials(data))
             .unwrap_or(Value::Null);
         Self {
             windows: vec![],

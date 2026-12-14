@@ -52,6 +52,105 @@ const PrismChannel = (() => {
   function check(ok) {
     if (!ok) throw Error('Invalid link or message');
   }
+  // Fixed-width, canonical base64url prevents alternative spellings of the
+  // same key or packet from bypassing request and replay checks.
+  function unlockBytes(value, length) {
+    check(typeof value === 'string' && value.length === Math.ceil((length * 4) / 3));
+    check(/^[\w-]+$/.test(value));
+    const bytes = decode(value);
+    check(bytes.length === length && encode(bytes) === value);
+    return bytes;
+  }
+
+  const unlockCurve = { name: 'ECDH', namedCurve: 'P-256' };
+  async function unlockPair() {
+    const pair = await crypto.subtle.generateKey(unlockCurve, false, ['deriveBits']);
+    const raw = await crypto.subtle.exportKey('raw', pair.publicKey);
+    return { privateKey: pair.privateKey, publicKey: encode(new Uint8Array(raw)) };
+  }
+  async function unlockKey(privateKey, room, requestId, hostKey, viewerKey, usage) {
+    check(hostKey !== viewerKey);
+    const peer = unlockBytes(usage === 'encrypt' ? viewerKey : hostKey, 65);
+    check(peer[0] === 4);
+    const publicKey = await crypto.subtle.importKey('raw', peer, unlockCurve, false, []);
+    const shared = await crypto.subtle.deriveBits(
+      { name: 'ECDH', public: publicKey },
+      privateKey,
+      256,
+    );
+    const seed = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']);
+    new Uint8Array(shared).fill(0);
+    const transcript = ['Prism-1 invitation unlock', room, requestId, hostKey, viewerKey].join('.');
+    return crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: decode(requestId), info: enc.encode(transcript) },
+      seed,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      [usage],
+    );
+  }
+
+  // The account service must authenticate the viewer and authorize its public
+  // key for this room before the host wraps the invitation. Only the browser
+  // with the corresponding in-memory private key can use that envelope.
+  async function wrapLink(secret, room, requestId, publicKey) {
+    unlockBytes(secret, 32);
+    unlockBytes(room, 16);
+    unlockBytes(requestId, 16);
+    const host = await unlockPair();
+    const key = await unlockKey(
+      host.privateKey,
+      room,
+      requestId,
+      host.publicKey,
+      publicKey,
+      'encrypt',
+    );
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const sealed = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce },
+      key,
+      enc.encode(secret),
+    );
+    return [host.publicKey, encode(nonce), encode(new Uint8Array(sealed))].join('.');
+  }
+  async function newUnlock(room) {
+    unlockBytes(room, 16);
+    const requestId = random(16);
+    const pair = await unlockPair();
+    const publicKey = pair.publicKey;
+    let pending = false;
+    async function unwrap(envelope) {
+      check(pair.privateKey && !pending);
+      // 65-byte raw P-256 key, 12-byte nonce, 43-byte invitation plus GCM tag.
+      check(typeof envelope === 'string' && envelope.length === 184);
+      const parts = envelope.split('.');
+      check(parts.length === 3);
+      const [hostKey, nonce, sealed] = parts;
+      const iv = unlockBytes(nonce, 12);
+      const ciphertext = unlockBytes(sealed, 59);
+      pending = true;
+      try {
+        const key = await unlockKey(
+          pair.privateKey,
+          room,
+          requestId,
+          hostKey,
+          publicKey,
+          'decrypt',
+        );
+        const clear = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+        const secret = dec.decode(clear);
+        unlockBytes(secret, 32);
+        pair.privateKey = null;
+        return secret;
+      } finally {
+        pending = false;
+      }
+    }
+    return { requestId, publicKey, unwrap };
+  }
+
   function endpoint(raw, viewer = false) {
     const u = new URL(raw);
     const local = ['localhost', '127.0.0.1'].includes(u.hostname);
@@ -219,6 +318,17 @@ const PrismChannel = (() => {
     ws.onerror = () => stop('Could not connect to the relay');
     return { send, stop };
   }
-  return { keys, connect, endpoint, random, encode, roomId, sealLabel, openLabel };
+  return {
+    keys,
+    connect,
+    endpoint,
+    random,
+    encode,
+    roomId,
+    sealLabel,
+    openLabel,
+    newUnlock,
+    wrapLink,
+  };
 })();
 if (typeof module !== 'undefined') module.exports = PrismChannel;

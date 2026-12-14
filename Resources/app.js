@@ -5,6 +5,7 @@ const paths = {
   down: 'm6 9 6 6 6-6',
   close: 'm6 6 12 12M6 18 18 6',
   link: 'M10 13a5 5 0 0 0 7 0l4-4a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-4 4a5 5 0 0 0 7 7l2-2',
+  linked: 'M10 7H7a5 5 0 0 0 0 10h3M14 7h3a5 5 0 0 1 0 10h-3M7 12h10',
   sessions: 'M3 7h14v13H3z M7 4h14v12 M3 11h14',
   window: 'M3 5h18v14H3z M3 9h18',
   terminal: 'm4 6 6 6-6 6M13 18h7',
@@ -59,7 +60,7 @@ function hide() {
   panel.replaceChildren();
   openPanel = '';
   panel.onkeydown = null;
-  term?.focus();
+  if (document.hasFocus?.() !== false) term?.focus();
 }
 function show(html, kind = '', pop = false) {
   panel.hidden = false;
@@ -299,12 +300,14 @@ function chromeBar() {
 }
 function renderLink() {
   const link = $('link');
-  link.classList.toggle('live', !!remote && remote.status !== 'Waiting for approval');
+  link.classList.toggle('live', !!remote?.linked);
+  link.classList.toggle('viewing', !!remote?.active);
   link.title = remote
-    ? remote.status + (remote.email ? ' · ' + remote.email : '')
+    ? [remote.status, remote.email, remote.label].filter(Boolean).join(' · ')
     : 'Enable remotely';
+  link.setAttribute('aria-label', link.title);
   link.innerHTML =
-    icon('link') +
+    icon(remote?.linked ? 'linked' : 'link') +
     (remote ? '<span class="cut">' + esc(remote.email || remote.status) + '</span>' : '');
 }
 $('bar').onmousedown = (e) => {

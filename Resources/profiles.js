@@ -59,7 +59,9 @@ function applyTheme() {
   const style = document.documentElement.style;
   for (const k of ['bg', 'fg', 'accent']) style.setProperty('--' + k, profile[k]);
   style.colorScheme = parseInt(profile.bg.slice(3, 5), 16) > 140 ? 'light' : 'dark';
-  term.options = terminalOptions();
+  const appearance = terminalOptions();
+  term.options = appearance;
+  remote?.appearance(appearance);
   requestAnimationFrame(fit);
 }
 function editor(key) {

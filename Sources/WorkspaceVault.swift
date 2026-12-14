@@ -2,6 +2,20 @@ import Foundation
 import Security
 import WebKit
 
+// Accept old records with no PIN. A present but corrupt verifier must never
+// become an unprotected link. Keep the original UTF-8 payload unchanged.
+func validWorkspaceCredential(_ value: String, key: String) -> Bool {
+  guard value.utf8.count <= 4096,
+    let record = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
+    record["key"] as? String == key, record["pin"] == nil
+  else { return false }
+  guard let pin = record["pinVerifier"] else { return true }
+  guard let verifier = pin as? String, verifier.utf8.count == 66 else { return false }
+  return verifier.range(
+    of: #"^[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}$"#, options: .regularExpression
+  ) != nil
+}
+
 // Keep blocking Keychain calls off the UI thread, serializing edits across tabs.
 private actor WorkspaceSecrets {
   static let shared = WorkspaceSecrets()
@@ -23,11 +37,11 @@ private actor WorkspaceSecrets {
       let status = SecItemCopyMatching(lookup as CFDictionary, &result)
       if status == errSecItemNotFound { return "" }
       guard status == errSecSuccess, let bytes = result as? Data, bytes.count <= 4096,
-        let text = String(data: bytes, encoding: .utf8)
+        let text = String(data: bytes, encoding: .utf8), validWorkspaceCredential(text, key: key)
       else { throw VaultFailure() }
       return text
     case "put":
-      guard let value, value.utf8.count <= 4096 else { throw VaultFailure() }
+      guard let value, validWorkspaceCredential(value, key: key) else { throw VaultFailure() }
       let bytes = Data(value.utf8)
       var item = query
       item[kSecValueData as String] = bytes

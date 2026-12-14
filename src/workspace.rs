@@ -1,6 +1,21 @@
 use super::*;
 use std::collections::HashSet;
 
+// The PTY process broadcasts settings to every view and saves them as JSON.
+// Remote credentials belong exclusively in the per-tab OS credential store.
+pub(super) fn has_credentials(data: &Value) -> bool {
+    match data {
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            matches!(
+                key.as_str(),
+                "pin" | "pinVerifier" | "protectedSecret" | "secret" | "proof"
+            ) || has_credentials(value)
+        }),
+        Value::Array(items) => items.iter().any(has_credentials),
+        _ => false,
+    }
+}
+
 struct Plan {
     windows: Vec<PlannedWindow>,
     layout: String,
@@ -184,6 +199,9 @@ impl App {
             }
             data = current;
         }
+        if has_credentials(&data) {
+            return Err("Remote access credentials cannot be saved in preferences.".into());
+        }
         let profiles = data["profiles"].as_array().ok_or("Missing profiles.")?;
         let default = data["default"]
             .as_str()
@@ -264,5 +282,22 @@ impl App {
             emit(json!({"event":"workspacesSaved","id":id}));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::*;
+
+    #[test]
+    fn credentials_never_belong_in_workspace_or_profile_settings() {
+        for key in ["pin", "pinVerifier", "protectedSecret", "secret", "proof"] {
+            let data = json!({"workspaces":[{"windows":[{"tabs":[{key: "sensitive"}]}]}]});
+            assert!(has_credentials(&data));
+            assert!(has_credentials(&json!({"profiles":[{key: null}]})));
+        }
+        assert!(!has_credentials(
+            &json!({"workspaces":[{"name":"secret","id":"proof"}]})
+        ));
     }
 }

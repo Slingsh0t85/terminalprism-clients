@@ -68,11 +68,18 @@ async function restoreWorkspaceLink() {
     workspaceKey = key;
     if (!raw) return;
     const record = JSON.parse(raw);
+    if ('protectedSecret' in record || 'pinVerifier' in record) {
+      record.secret = record.pinVerifier && !('secret' in record) ? record.protectedSecret : '';
+    }
     if (
       record.key !== key ||
       !/^[\w-]{22}$/.test(record.room) ||
       !/^[\w-]{43}$/.test(record.secret) ||
       !/^[\w-]{43}$/.test(record.proof) ||
+      'pin' in record ||
+      ('pinVerifier' in record &&
+        (typeof record.pinVerifier !== 'string' ||
+          !/^[\w-]{22}\.[\w-]{43}$/.test(record.pinVerifier))) ||
       typeof record.control !== 'boolean' ||
       !record.email ||
       !Number.isSafeInteger(record.expires) ||

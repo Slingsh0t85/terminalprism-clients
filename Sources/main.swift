@@ -49,8 +49,17 @@ final class PairingHandler: NSObject, WKScriptMessageHandlerWithReply {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     var payload = ["room": room, "proof": proof]
-    if let phase = body["phase"], ["connect", "ready", "label", "offline"].contains(phase) {
+    if let phase = body["phase"], ["connect", "ready", "label", "offline", "unlock"].contains(phase) {
       payload["phase"] = phase
+      if body["heartbeat"] == "1" { payload["heartbeat"] = "1" }
+      if body["accountAccess"] == "1" { payload["accountAccess"] = "1" }
+      if phase == "unlock", let requestID = body["requestId"], requestID.utf8.count == 22,
+        let key = body["publicKey"], key.utf8.count == 87,
+        let envelope = body["envelope"], envelope.utf8.count <= 600 {
+        payload["requestId"] = requestID
+        payload["publicKey"] = key
+        payload["envelope"] = envelope
+      }
       if phase == "label", let sealed = body["sealed"], sealed.utf8.count <= 1517 {
         payload["sealed"] = sealed
       }

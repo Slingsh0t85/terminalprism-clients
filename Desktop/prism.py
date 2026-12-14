@@ -1,10 +1,14 @@
 """Qt host for Linux and Windows. The Rust process owns every shell and tab."""
 import json
 import math
-import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+if __package__:
+    from .workspace_store import credential
+else:
+    from workspace_store import credential
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QPoint, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QCursor, QFontDatabase, QColor, QIcon, QDesktopServices
@@ -34,45 +38,6 @@ class WorkspaceVault(QObject):
         super().__init__(view)
         self.completed.connect(self.deliver, Qt.ConnectionType.QueuedConnection)
 
-    @staticmethod
-    def backend():
-        # Never use auto-discovery, chained backends or plaintext fallbacks.
-        if sys.platform == "win32":
-            from keyring.backends.Windows import WinVaultKeyring
-            store = WinVaultKeyring()
-            store.persist = "local machine"
-            return store
-        if sys.platform == "linux":
-            from keyring.backends.SecretService import Keyring
-            return Keyring()
-        raise RuntimeError("Unsupported secure store")
-
-    @staticmethod
-    def perform(action, key, value):
-        if not isinstance(key, str) or not re.fullmatch("[0-9a-fA-F]{64}", key):
-            raise ValueError
-        if action not in ("get", "put", "delete"):
-            raise ValueError
-        if action == "put" and (not isinstance(value, str) or len(value.encode()) > 4096):
-            raise ValueError
-        key = key.lower()
-        # Windows Credential Manager has one entry per target name.
-        service = "app.prismterm.desktop.workspace.v1." + key
-        store = WorkspaceVault.backend()
-        if action == "put":
-            store.set_password(service, key, value)
-            return "ok"
-        result = store.get_password(service, key)
-        if action == "delete":
-            if result is not None:
-                store.delete_password(service, key)
-            return "ok"
-        if result is None:
-            return ""
-        if not isinstance(result, str) or len(result.encode()) > 4096:
-            raise ValueError
-        return result
-
     def submit(self, msg):
         view = self.parent()
         request = msg.get("request")
@@ -83,7 +48,7 @@ class WorkspaceVault(QObject):
     def run(self, request, action, key, value):
         reply = dict(event="vaultResult", request=request)
         try:
-            reply["value"] = self.perform(action, key, value)
+            reply["value"] = credential(action, key, value)
         except Exception:
             # Provider messages can contain sensitive data.
             reply["error"] = "Could not access the system keyring. Check that it is installed and unlocked."

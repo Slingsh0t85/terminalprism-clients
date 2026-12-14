@@ -19,6 +19,7 @@ jobs:
           python-version: '3.12'
       - run: cargo build --locked
       - run: cargo test --locked
+      - run: python -m unittest Tests.workspace_store
       - run: node --test Tests/frontend.test.js Tests/editor.test.js Tests/workspace-link.test.js
       - if: runner.os != 'Windows'
         run: |
@@ -30,7 +31,10 @@ jobs:
           sudo apt-get install -y tmux
           python3 Tests/tmux.py
       - if: runner.os == 'macOS'
-        run: ./Scripts/build-mac.sh
+        run: |
+          ./Scripts/build-mac.sh
+          swiftc Sources/WorkspaceVault.swift Tests/VaultCheck.swift -o .build/vault-check
+          .build/vault-check
       - if: runner.os != 'macOS'
         run: |
           python -m pip install -r Desktop/requirements.txt

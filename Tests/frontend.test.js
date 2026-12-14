@@ -12,7 +12,14 @@ test('desktop boot, xterm parsing, shared profile changes, inherited launches, h
     if (!elements.has(id))
       elements.set(id, {
         style: { setProperty() {} },
-        classList: { toggle() {} },
+        classList: {
+          toggle(key, enabled) {
+            this[key] = enabled;
+          },
+        },
+        setAttribute(name, value) {
+          this[name] = value;
+        },
         hidden: true,
         querySelector() {
           return null;
@@ -81,10 +88,36 @@ test('desktop boot, xterm parsing, shared profile changes, inherited launches, h
   assert.equal(run('term.buffer.active.getLine(0).translateToString(true)'), 'hello world');
   assert.match(run('serial.serialize({scrollback:0})'), /hello/);
   assert(sent.some((m) => m.op === 'ack'));
+  const updates = [];
+  env.updates = updates;
+  run(
+    "remote = {linked: true, active:true, label:'Work · Build', email:'alice@example.com', status:'Device connected', rename(){}, resize(){}, appearance: value => updates.push(remoteAppearance(value))}",
+  );
   layout.settings = run('defaults()');
   layout.settings.profiles[1].size = 17;
+  layout.settings.profiles[1].font = 'Monaco';
+  layout.settings.profiles[1].shape = 'underline';
   env.receive(layout);
   assert.equal(run('term.options.fontSize'), 17);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].fontSize, 17);
+  assert.match(updates[0].fontFamily, /Monaco/);
+  assert.equal(updates[0].lineHeight, 1.21);
+  assert.equal(updates[0].cursorStyle, 'underline');
+  assert.equal(updates[0].cursorBlink, true);
+  assert.equal(updates[0].accent, layout.settings.profiles[1].accent);
+  assert.equal(updates[0].theme.background, '#0b2021');
+  assert.equal(el('link').classList.live, true);
+  assert.equal(el('link').classList.viewing, true);
+  assert.match(el('link').title, /Device connected · alice@example.com · Work · Build/);
+  assert.match(el('link').innerHTML, /alice@example.com/);
+  run("action('larger')");
+  assert.equal(updates.at(-1).fontSize, 18);
+  run("action('reset')");
+  assert.equal(updates.at(-1).fontSize, 17);
+  run('remote=null; renderLink()');
+  assert.equal(el('link').classList.live, false);
+  assert.doesNotMatch(el('link').innerHTML, /alice@example.com/);
   el('add').onclick({});
   assert.equal(sent.at(-1).op, 'new');
   assert.equal(sent.at(-1).id, 1);
@@ -141,13 +174,19 @@ test('pairing survives transient failures, confirms email and synchronizes encry
     title: (t) => t.name,
     remote: null,
     openPanel: 'link',
+    ended: false,
     $: el,
     esc: (s) => s,
     boot() {},
     renderLink() {},
     post: (op, data) => posts.push({ op, ...data }),
-    show: (html) => (el('panel').html = html),
-    hide() {},
+    show(html, kind) {
+      env.openPanel = kind;
+      el('panel').html = html;
+    },
+    hide() {
+      env.openPanel = '';
+    },
     toast() {},
     setTimeout: (fn, ms) => {
       timeouts.set(fn, ms);
@@ -161,7 +200,8 @@ test('pairing survives transient failures, confirms email and synchronizes encry
     term: { write: (text, fn) => fn() },
     serial: { serialize: () => '' },
     size: () => ({ cols: 80, rows: 25 }),
-    terminalOptions: () => ({}),
+    profile: { accent: '#ffef77' },
+    terminalOptions: () => ({ theme: { background: '#101113' }, fontSize: 14 }),
     window: { webkit: { messageHandlers: { prismPair: { postMessage: native } } } },
     PrismChannel: {
       ...channel,
@@ -175,12 +215,14 @@ test('pairing survives transient failures, confirms email and synchronizes encry
   const start = () => env.beginLink(new URL('https://app.terminalprism.com/'), false);
   const tick = async () => {
     await new Promise((resolve) => setImmediate(resolve));
-    const [fn, delay] = timeouts.entries().next().value;
+    const [fn, delay] = [...timeouts].sort((a, b) => a[1] - b[1])[0];
     timeouts.delete(fn);
     now += delay;
     await fn();
   };
-  await start();
+  await Promise.all([start(), start()]);
+  el('share').onclick();
+  assert.equal(posts.filter((m) => m.op === 'browser').length, 1);
   const params = new URLSearchParams(new URL(posts[0].url).hash.slice(1));
   assert.equal(+params.get('deadline') - now, 300000);
   assert.equal(params.get('room'), calls[0].room);
@@ -195,15 +237,31 @@ test('pairing survives transient failures, confirms email and synchronizes encry
   approved = true;
   await tick();
   assert.equal(env.remote.email, 'test@example.com');
-  assert.match(el('panel').html, /test@example.com/);
+  assert.equal(env.openPanel, '');
+  assert.equal(env.remote.linked, true);
+  assert.equal(calls[0].heartbeat, '1');
   assert(posts.some((m) => m.op === 'linked' && m.value));
   host.onReady();
-  assert(calls.some((m) => m.phase === 'ready'));
+  assert(calls.some((m) => m.phase === 'ready' && m.heartbeat === '1'));
   host.onVerified();
+  assert.equal(env.openPanel, '');
+  assert.equal(env.remote.active, true);
   assert.equal(frames[0].label, 'Work · A');
+  assert.equal(frames[0].appearance.fontSize, 14);
+  assert.equal(frames[0].appearance.accent, '#ffef77');
+  assert.equal(frames[0].theme, frames[0].appearance.theme);
+  env.remote.appearance({ fontSize: 20, theme: { background: '#222' } });
+  assert.equal(frames.at(-1).type, 'appearance');
+  assert.equal(frames.at(-1).appearance.fontSize, 20);
+  assert.equal(frames.at(-1).appearance.accent, '#ffef77');
+  env.linkPanel();
+  assert.equal(el('linkAccount').textContent, 'Linked to test@example.com');
+  assert.equal(el('viewerControls').hidden, false);
   env.tab.name = 'New name';
   env.remote.rename();
   assert.equal(frames.at(-1).label, 'Work · New name');
+  assert.equal(el('linkName').textContent, 'Work · New name');
+  assert.equal(env.openPanel, 'link');
   for (let i = 0; i < 50 && !calls.some((m) => m.phase === 'label'); i++)
     await new Promise((resolve) => setTimeout(resolve, 2));
   await tick();
