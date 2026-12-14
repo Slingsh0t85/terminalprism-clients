@@ -184,6 +184,7 @@ header button {
   background: currentColor;
   flex: none;
 }
+#link { max-width: min(200px, 25vw); }
 #link.live {
   background: #e14d6325;
   color: #ff718a;

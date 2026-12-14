@@ -292,8 +292,14 @@ function chromeBar() {
   }
   $('space').textContent = win.name;
   $('profile').innerHTML = dot(profile) + '<span>' + esc(profile.name) + '</span>' + icon('down');
-  $('link').classList.toggle('live', tab.linked);
-  $('link').title = tab.linked ? 'Manage remote access' : 'Enable remotely';
+  remote?.rename();
+  renderLink();
+}
+function renderLink() {
+  const link = $('link');
+  link.classList.toggle('live', !!remote && remote.status !== 'Waiting for approval');
+  link.title = remote ? remote.status + (remote.email ? ' · ' + remote.email : '') : 'Enable remotely';
+  link.innerHTML = icon('link') + (remote ? '<span class="cut">' + esc(remote.email || remote.status) + '</span>' : '');
 }
 $('bar').onmousedown = (e) => {
   if (e.button === 0 && !e.target.closest('button'))

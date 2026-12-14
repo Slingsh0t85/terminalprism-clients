@@ -41,7 +41,7 @@ Use the menus next to + for window actions. Ctrl+Shift+T and Ctrl+Shift+N open a
 
 ## Remote sessions
 
-Use the link icon, choose permissions, then **Enable remotely**. The default address is https://app.terminalprism.com. Only use a trusted deployment. The default browser signs in by email code if necessary. Accept the session there. On another device open the private link from the accepted page or the desktop app and sign into the same account. Private links contain a secret. Never post one publicly. Remote control grants shell access. Disable it on the desktop to end remote access. The independent web project is https://github.com/Slingsh0t85/terminalprism-web-platform.
+Use the link icon, choose permissions, then **Enable remotely**. The default address is https://app.terminalprism.com. Only use a trusted deployment. The default browser signs in by email code if necessary. Accept the session there within five minutes. Prism keeps checking while you sign in, then shows the accepting email in the tab toolbar and remote access panel. Check that it matches your account. **Linked** means approval succeeded. **Device connected** means a viewer completed the encrypted handshake. Renaming a window or tab updates the live viewer and the session list on devices with the private link. On another device open the private link from the accepted page or the desktop app and sign into the same account. Private links contain a secret. Never post one publicly. Remote control grants shell access. Disable it on the desktop to end remote access. The independent web project is https://github.com/Slingsh0t85/terminalprism-web-platform.
 
 ## Verification
 

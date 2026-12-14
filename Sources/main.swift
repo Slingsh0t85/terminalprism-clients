@@ -7,6 +7,78 @@ func json(_ object: Any) -> String {
   String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
 }
 
+// Local file views can have opaque origins and background-network restrictions.
+// Expose only the two desktop operations, with no cookies or HTTP redirects.
+final class PairingTransport: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+  static let shared = PairingTransport()
+  lazy var session: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.httpCookieStorage = nil
+    config.urlCredentialStorage = nil
+    config.urlCache = nil
+    config.timeoutIntervalForResource = 12
+    return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+  }()
+
+  func urlSession(
+    _ session: URLSession, task: URLSessionTask,
+    willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
+    completionHandler: @escaping (URLRequest?) -> Void
+  ) {
+    completionHandler(nil)
+  }
+}
+
+final class PairingHandler: NSObject, WKScriptMessageHandlerWithReply {
+  func userContentController(
+    _ controller: WKUserContentController, didReceive message: WKScriptMessage,
+    replyHandler: @escaping (Any?, String?) -> Void
+  ) {
+    guard message.frameInfo.isMainFrame,
+      let source = message.frameInfo.request.url, source.isFileURL,
+      source.standardizedFileURL.path == root.appendingPathComponent("index.html").standardizedFileURL.path,
+      let body = message.body as? [String: String],
+      let action = body["action"], ["check", "disable"].contains(action),
+      let room = body["room"], room.range(of: "^[A-Za-z0-9_-]{22}$", options: .regularExpression) != nil,
+      let proof = body["proof"], proof.range(of: "^[A-Za-z0-9_-]{43}$", options: .regularExpression) != nil
+    else {
+      replyHandler(nil, "Invalid desktop pairing request")
+      return
+    }
+    var request = URLRequest(url: URL(string: "https://app.terminalprism.com/api/" + action)!)
+    request.httpMethod = "POST"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    var payload = ["room": room, "proof": proof]
+    if let phase = body["phase"], ["connect", "ready", "label"].contains(phase) {
+      payload["phase"] = phase
+      if phase == "label", let sealed = body["sealed"], sealed.utf8.count <= 1517 {
+        payload["sealed"] = sealed
+      }
+    }
+    request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+    Task { @MainActor in
+      do {
+        let (data, response) = try await PairingTransport.shared.session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+          replyHandler(nil, "No HTTP response")
+          return
+        }
+        guard http.statusCode == 200 else {
+          replyHandler(nil, "HTTP \(http.statusCode)")
+          return
+        }
+        guard data.count < 4096, let result = try JSONSerialization.jsonObject(with: data) as? Message else {
+          replyHandler(nil, "Invalid pairing response")
+          return
+        }
+        replyHandler(result, nil)
+      } catch {
+        replyHandler(nil, "Network error \((error as NSError).code)")
+      }
+    }
+  }
+}
+
 final class ShellView: WKWebView {
   var tab = 0
   var loaded = false
@@ -138,6 +210,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     cfg.websiteDataStore = .nonPersistent()
     if #available(macOS 14.0, *) { cfg.preferences.inactiveSchedulingPolicy = .none }
     cfg.userContentController.add(self, name: "prism")
+    cfg.userContentController.addScriptMessageHandler(PairingHandler(), contentWorld: .page, name: "prismPair")
     let view = ShellView(frame: frame, configuration: cfg)
     view.tab = id
     view.navigationDelegate = self

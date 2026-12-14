@@ -26,40 +26,55 @@ function linkPanel() {
   };
 }
 async function beginLink(site, control) {
-  const room = PrismChannel.random(16),
+  const room = PrismChannel.roomId(),
     secret = PrismChannel.random(32),
     proof = PrismChannel.random(32);
   const challenge = PrismChannel.encode(
     new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(proof))),
   );
-  const label = [win.name, title(tab)].filter(Boolean).join(' · ');
-  const accept = new URL(site),
-    invite = new URL(site);
+  const currentLabel = () =>
+    Array.from([win.name, title(tab)].filter(Boolean).join(' · '))
+      .slice(0, 200)
+      .join('');
+  let label = currentLabel();
+  const deadline = Date.now() + 5 * 60000;
+  const accept = new URL(site);
   accept.hash = new URLSearchParams({
     enable: challenge,
+    deadline: String(deadline),
     room,
     secret,
     label,
     mode: control ? 'control' : 'view',
   });
-  invite.hash = new URLSearchParams({ room, secret, label });
   let stage = 'pending',
     channel,
     active = false,
     stopped = false,
-    tries = 0,
+    linked = false,
+    email = '',
+    problem = '',
     timeout,
-    until = Date.now() + 10 * 60000;
-  async function api(action) {
+    readyTimer,
+    labelTimer,
+    syncing = false,
+    savedLabel = '',
+    until = deadline;
+  async function api(action, extras = {}) {
+    const native = window.webkit?.messageHandlers?.prismPair;
+    const payload = { room, proof, ...extras };
+    if (native && site.origin === 'https://app.terminalprism.com')
+      return native.postMessage({ action, ...payload });
     const res = await fetch(new URL('/api/' + action, site), {
       method: 'POST',
       credentials: 'omit',
       referrerPolicy: 'no-referrer',
       headers: { 'Content-Type': 'text/plain' },
-      body: JSON.stringify({ room, proof }),
+      redirect: 'error',
+      body: JSON.stringify(payload),
       signal: AbortSignal.timeout(10000),
     });
-    if (!res.ok) throw Error('Unavailable');
+    if (!res.ok) throw Error('HTTP ' + res.status);
     return res.json();
   }
   function stop(reason = 'Remote access disabled') {
@@ -67,19 +82,66 @@ async function beginLink(site, control) {
     stopped = true;
     active = false;
     clearTimeout(timeout);
+    clearTimeout(readyTimer);
+    clearTimeout(labelTimer);
     clearInterval(expiration);
     channel?.stop();
     api('disable').catch(() => {});
     remote = null;
     post('linked', { value: false });
+    renderLink();
     if (openPanel === 'link') hide();
     toast(reason);
   }
   const expiration = setInterval(() => {
-    if (Date.now() >= until) stop('Remote access expired');
+    if (Date.now() >= until)
+      stop(linked ? 'Remote access expired' : 'Pairing expired. Enable remotely to try again.');
+    else if (stage === 'pending' && openPanel === 'link' && $('countdown'))
+      $('countdown').textContent = remaining();
   }, 2000);
+  function remaining() {
+    const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    return Math.floor(seconds / 60) + 'm ' + String(seconds % 60).padStart(2, '0') + 's';
+  }
+  async function syncLabel() {
+    if (syncing || !linked || stopped || label === savedLabel) return;
+    syncing = true;
+    const current = label;
+    try {
+      const sealed = await PrismChannel.sealLabel(secret, room, current);
+      if (stopped) return;
+      const result = await api('check', { phase: 'label', sealed });
+      if (result.pending) return stop('Session expired');
+      savedLabel = current;
+    } catch {
+      // A transient failure must not close the encrypted terminal.
+    } finally {
+      syncing = false;
+      if (!stopped && savedLabel !== label)
+        labelTimer = setTimeout(syncLabel, current === label ? 5000 : 100);
+    }
+  }
+  function rename() {
+    const next = currentLabel();
+    if (label === next || stopped) return;
+    label = next;
+    if (active) channel.send({ type: 'label', label });
+    if (openPanel === 'link') display();
+    clearTimeout(labelTimer);
+    labelTimer = setTimeout(syncLabel, 300);
+  }
+  async function announce(session) {
+    if (stopped || session !== channel) return;
+    try {
+      const result = await api('check', { phase: 'ready' });
+      if (result.pending && session === channel) stop('Session expired');
+    } catch {
+      if (!stopped && session === channel) readyTimer = setTimeout(() => announce(session), 2500);
+    }
+  }
   function update(next) {
     stage = next;
+    renderLink();
     if (openPanel === 'link') display();
   }
   function connect(auth) {
@@ -91,8 +153,9 @@ async function beginLink(site, control) {
       relay: auth.relay,
       protocol: auth.protocol,
       onReady() {
-        tries = 0;
+        if (stopped || channel !== session) return;
         update('waiting');
+        announce(session);
       },
       onVerified() {
         if (stopped || Date.now() >= until) return stop();
@@ -100,7 +163,14 @@ async function beginLink(site, control) {
           if (stopped || session !== channel || Date.now() >= until) return;
           const screen = serial.serialize({ scrollback: 0 });
           if (screen.length > 180000) return stop('Reduce the window size and try again');
-          session.send({ type: 'screen', ...size(), control, screen, theme: terminalOptions().theme });
+          session.send({
+            type: 'screen',
+            ...size(),
+            control,
+            screen,
+            label,
+            theme: terminalOptions().theme,
+          });
           active = true;
           update('live');
           toast(control ? 'Remote control connected' : 'Viewer connected');
@@ -129,26 +199,48 @@ async function beginLink(site, control) {
   }
   async function check() {
     if (stopped) return;
+    if (Date.now() >= until) return stop(linked ? 'Remote access expired' : 'Pairing expired');
     try {
-      const auth = await api('check');
+      const auth = await api('check', { phase: 'connect' });
       if (stopped) return;
+      if (Date.now() >= until) return stop(linked ? 'Remote access expired' : 'Pairing expired');
       if (auth.pending) {
-        if (stage !== 'pending') return stop('Session expired');
-        timeout = setTimeout(check, 1800);
+        if (linked) return stop('Session expired');
+        if (problem) {
+          problem = '';
+          update('pending');
+        }
+        timeout = setTimeout(check, 2000);
         return;
       }
+      if (!auth.protocol || !auth.relay || !(auth.expires > Date.now()))
+        throw Error('Invalid response');
+      problem = '';
+      if (!linked) {
+        linked = true;
+        email = auth.email || '';
+        post('linked', { value: true });
+        toast(email ? 'Linked to ' + email : 'Terminal linked');
+        update('connecting');
+        syncLabel();
+      }
       connect(auth);
-    } catch {
+    } catch (err) {
       if (stopped) return;
-      if (++tries >= 5) return stop('Web app unavailable. Check the site and try again.');
-      timeout = setTimeout(check, 2500);
+      const detail = String(err?.message || '').match(
+        /HTTP \d{3}|Network error -?\d+|Invalid desktop pairing request|Invalid response/,
+      );
+      problem = (detail ? detail[0] + '. ' : '') + 'Cannot reach the web app. Retrying…';
+      update(linked ? 'reconnecting' : 'pending');
+      timeout = setTimeout(check, 3000);
     }
   }
   function display() {
     const waiting = stage === 'pending';
     const heading = {
-      pending: 'Accept in your browser',
-      waiting: 'Ready to connect',
+      pending: 'Waiting for approval',
+      connecting: 'Linked · Connecting to relay…',
+      waiting: 'Linked · Ready to connect',
       live: 'Device connected',
       reconnecting: 'Reconnecting…',
     }[stage];
@@ -160,8 +252,12 @@ async function beginLink(site, control) {
         ' · ' +
         (control ? 'View and control' : 'View only') +
         '</p>' +
+        (email ? '<p>Linked to <strong>' + esc(email) + '</strong></p>' : '') +
+        (problem ? '<p role="alert">' + esc(problem) + '</p>' : '') +
         (waiting
-          ? '<p>Sign in and choose Accept terminal within ten minutes. This tab stays local until you accept.</p>'
+          ? '<p>Sign in and choose Accept terminal in your browser. Checking automatically for <strong id="countdown">' +
+            remaining() +
+            '</strong>.</p>'
           : '<p>Open the private link on another device signed into your account. Keep the link private. Access ends at ' +
             new Date(until).toLocaleTimeString() +
             '.</p>') +
@@ -175,6 +271,8 @@ async function beginLink(site, control) {
     $('share').onclick = () => {
       if (waiting) post('browser', { url: accept.href });
       else {
+        const invite = new URL(site);
+        invite.hash = new URLSearchParams({ room, secret, label });
         post('copy', { text: invite.href });
         toast('Private link copied');
       }
@@ -182,6 +280,13 @@ async function beginLink(site, control) {
   }
   remote = {
     stop,
+    rename,
+    get email() {
+      return email;
+    },
+    get status() {
+      return linked ? (active ? 'Device connected' : 'Linked') : 'Waiting for approval';
+    },
     panel: display,
     output: (data) => {
       if (active) channel.send({ type: 'data', data });
@@ -190,9 +295,9 @@ async function beginLink(site, control) {
       if (active) channel.send({ type: 'size', ...size() });
     },
   };
-  post('linked', { value: true });
+  renderLink();
   display();
   post('browser', { url: accept.href });
-  timeout = setTimeout(check, 1500);
+  void check();
 }
 boot();

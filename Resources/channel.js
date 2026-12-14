@@ -13,6 +13,42 @@ const PrismChannel = (() => {
   const decode = (s) =>
     Uint8Array.from(atob(s.replaceAll('-', '+').replaceAll('_', '/')), (c) => c.charCodeAt(0));
   const random = (n) => encode(crypto.getRandomValues(new Uint8Array(n)));
+  // Keep the existing 22-character room format using the 16 bytes of a UUIDv4.
+  function roomId() {
+    const bytes = crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    return encode(bytes);
+  }
+  // Names must remain available between WebSocket connections. Derive a
+  // separate key for this room, independent of the live session keys.
+  async function labelKey(secret, room) {
+    const seed = await crypto.subtle.importKey('raw', decode(secret), 'HKDF', false, ['deriveKey']);
+    return crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt: decode(room), info: enc.encode('Prism-1 room label') },
+      seed,
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt'],
+    );
+  }
+  async function sealLabel(secret, room, label) {
+    const nonce = crypto.getRandomValues(new Uint8Array(12));
+    const key = await labelKey(secret, room);
+    const sealed = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce },
+      key,
+      enc.encode(label),
+    );
+    return encode(nonce) + '.' + encode(new Uint8Array(sealed));
+  }
+  async function openLabel(secret, room, packet) {
+    const [nonce, ciphertext] = packet.split('.');
+    const key = await labelKey(secret, room);
+    return dec.decode(
+      await crypto.subtle.decrypt({ name: 'AES-GCM', iv: decode(nonce) }, key, decode(ciphertext)),
+    );
+  }
   function check(ok) {
     if (!ok) throw Error('Invalid link or message');
   }
@@ -41,7 +77,11 @@ const PrismChannel = (() => {
     async function agree(peer) {
       check(typeof peer === 'string' && peer.length === 87 && peer !== pub);
       const key = await crypto.subtle.importKey('raw', decode(peer), curve, false, []);
-      const shared = await crypto.subtle.deriveBits({ name: 'ECDH', public: key }, pair.privateKey, 256);
+      const shared = await crypto.subtle.deriveBits(
+        { name: 'ECDH', public: key },
+        pair.privateKey,
+        256,
+      );
       const transcript = ['Prism-1', room, host ? pub : peer, host ? peer : pub].join('.');
       const seed = await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveBits']);
       const bits = await crypto.subtle.deriveBits(
@@ -63,7 +103,9 @@ const PrismChannel = (() => {
           const data = enc.encode(JSON.stringify(msg));
           check(data.length <= 524288);
           return encode(
-            new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv(tx++) }, send, data)),
+            new Uint8Array(
+              await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv(tx++) }, send, data),
+            ),
           );
         },
         async open(packet) {
@@ -80,8 +122,20 @@ const PrismChannel = (() => {
     }
     return { pub, agree };
   }
-  function connect({ role, room, secret, relay, protocol, onReady, onVerified, onMessage, onClose }) {
-    check(['host', 'viewer'].includes(role) && /^[\w-]{22}$/.test(room) && /^[\w-]{43}$/.test(secret));
+  function connect({
+    role,
+    room,
+    secret,
+    relay,
+    protocol,
+    onReady,
+    onVerified,
+    onMessage,
+    onClose,
+  }) {
+    check(
+      ['host', 'viewer'].includes(role) && /^[\w-]{22}$/.test(room) && /^[\w-]{43}$/.test(secret),
+    );
     const url = endpoint(relay);
     url.pathname = '/v1/' + role + '/' + room;
     const ws = protocol ? new WebSocket(url.href, protocol) : new WebSocket(url.href);
@@ -165,6 +219,6 @@ const PrismChannel = (() => {
     ws.onerror = () => stop('Could not connect to the relay');
     return { send, stop };
   }
-  return { keys, connect, endpoint, random, encode };
+  return { keys, connect, endpoint, random, encode, roomId, sealLabel, openLabel };
 })();
 if (typeof module !== 'undefined') module.exports = PrismChannel;

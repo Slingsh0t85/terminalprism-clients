@@ -73,7 +73,10 @@ test('desktop boot, xterm parsing, shared profile changes, inherited launches, h
   assert(sent.some((m) => m.op === 'ready'));
   assert.equal(el('space').textContent, 'Build');
   assert.equal(run('term.options.theme.background'), '#0b2021');
-  env.receive({ event: 'data', data: Buffer.from('hello\x1b[32m world\x1b[0m').toString('base64') });
+  env.receive({
+    event: 'data',
+    data: Buffer.from('hello\x1b[32m world\x1b[0m').toString('base64'),
+  });
   await new Promise((resolve) => run('term').write('', resolve));
   assert.equal(run('term.buffer.active.getLine(0).translateToString(true)'), 'hello world');
   assert.match(run('serial.serialize({scrollback:0})'), /hello/);
@@ -93,4 +96,129 @@ test('desktop boot, xterm parsing, shared profile changes, inherited launches, h
   env.receive(layout);
   assert.equal(run('term.options.fontSize'), 17);
   run('term.dispose()');
+});
+
+test('pairing survives transient failures, confirms email and synchronizes encrypted renames', async () => {
+  const channel = require('../Resources/channel.js');
+  const { webcrypto } = require('node:crypto');
+  const calls = [],
+    posts = [],
+    frames = [],
+    timeouts = new Map(),
+    els = {};
+  let host,
+    approved = false,
+    failures = 6,
+    interval,
+    now = 1000000;
+  const el = (id) => (els[id] ??= {});
+  const native = async (m) => {
+    calls.push(m);
+    if (m.phase === 'connect') {
+      if (failures-- > 0) throw Error('Network error -1009');
+      if (!approved) return { pending: true };
+      return {
+        email: 'test@example.com',
+        protocol: 'ticket',
+        relay: 'wss://relay.example.com',
+        expires: now + 3600000,
+      };
+    }
+    return { ok: true };
+  };
+  const env = vm.createContext({
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    crypto: webcrypto,
+    win: { name: 'Work' },
+    tab: { name: 'A' },
+    Date: class extends Date {
+      static now() {
+        return now;
+      }
+    },
+    title: (t) => t.name,
+    remote: null,
+    openPanel: 'link',
+    $: el,
+    esc: (s) => s,
+    boot() {},
+    renderLink() {},
+    post: (op, data) => posts.push({ op, ...data }),
+    show: (html) => (el('panel').html = html),
+    hide() {},
+    toast() {},
+    setTimeout: (fn, ms) => {
+      timeouts.set(fn, ms);
+      return fn;
+    },
+    clearTimeout: (fn) => timeouts.delete(fn),
+    setInterval: (fn) => {
+      interval = fn;
+    },
+    clearInterval() {},
+    term: { write: (text, fn) => fn() },
+    serial: { serialize: () => '' },
+    size: () => ({ cols: 80, rows: 25 }),
+    terminalOptions: () => ({}),
+    window: { webkit: { messageHandlers: { prismPair: { postMessage: native } } } },
+    PrismChannel: {
+      ...channel,
+      connect(options) {
+        host = options;
+        return { send: (m) => frames.push(m), stop() {} };
+      },
+    },
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../Resources/link.js'), 'utf8'), env);
+  const start = () => env.beginLink(new URL('https://app.terminalprism.com/'), false);
+  const tick = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    const [fn, delay] = timeouts.entries().next().value;
+    timeouts.delete(fn);
+    now += delay;
+    await fn();
+  };
+  await start();
+  const params = new URLSearchParams(new URL(posts[0].url).hash.slice(1));
+  assert.equal(+params.get('deadline') - now, 300000);
+  assert.equal(params.get('room'), calls[0].room);
+  assert.equal(
+    params.get('enable'),
+    require('node:crypto').createHash('sha256').update(calls[0].proof).digest('base64url'),
+  );
+  assert(!JSON.stringify(calls).includes(params.get('secret')));
+  for (let n = 0; n < 7; n++) await tick();
+  assert(!posts.some((m) => m.op === 'linked'));
+  assert.equal(env.remote.status, 'Waiting for approval');
+  approved = true;
+  await tick();
+  assert.equal(env.remote.email, 'test@example.com');
+  assert.match(el('panel').html, /test@example.com/);
+  assert(posts.some((m) => m.op === 'linked' && m.value));
+  host.onReady();
+  assert(calls.some((m) => m.phase === 'ready'));
+  host.onVerified();
+  assert.equal(frames[0].label, 'Work · A');
+  env.tab.name = 'New name';
+  env.remote.rename();
+  assert.equal(frames.at(-1).label, 'Work · New name');
+  for (let i = 0; i < 50 && !calls.some((m) => m.phase === 'label'); i++)
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  await tick();
+  const packet = calls.filter((m) => m.phase === 'label').at(-1);
+  assert.equal(
+    await channel.openLabel(params.get('secret'), params.get('room'), packet.sealed),
+    'Work · New name',
+  );
+  assert(!JSON.stringify(calls).includes('New name'));
+  assert(calls.every((m) => m.room === params.get('room')));
+  env.remote.stop();
+  approved = false;
+  await start();
+  now += 300001;
+  interval();
+  assert.equal(env.remote, null);
+  assert.equal(calls.at(-1).action, 'disable');
 });
