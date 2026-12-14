@@ -24,11 +24,23 @@ Install tmux separately if needed. A regular tab opens the login shell and suppo
 | Reorder tabs | Drag the tab within the strip |
 | Move a window without merging | Drag empty title bar space |
 | Find text | ⌘F |
+| Saved Workspaces | ⇧⌘B |
+| Launch a saved workspace by list position | ⇧⌘1 through ⇧⌘9 |
 | Enable remote access | Link button or ⇧⌘L |
 
-The window name takes precedence over the active tab title. Names belong to live sessions. Only profile settings and the web app address persist across launches. Profiles include installed font families, size, line height, background, text, accent, cursor and ANSI palette. Use a monospaced font for predictable spacing. Saving a profile updates its open tabs. On macOS preferences live in `~/Library/Application Support/Prism/profiles.json`.
+The window name takes precedence over the active tab title. Live names last until the shell closes. Workspace names, window and tab settings, profiles and the web app address persist across launches. Profiles include installed font families, size, line height, background, text, accent, cursor and ANSI palette. Use a monospaced font for predictable spacing. Saving a profile updates its open tabs. On macOS preferences live in `~/Library/Application Support/Prism/profiles.json`.
 
 The directory lookup uses the foreground process and checks the matching client on tmux's default socket. Remote SSH directories and custom tmux sockets cannot reliably be inferred. A shell startup script may also change directories.
+
+## Saved Workspaces
+
+Open **Workspaces → Saved Workspaces** on the Mac or use the arrow next to **+** on any platform. On Linux and Windows use Ctrl+Shift+B and Ctrl+Shift+1 through 9. The first three workspaces also appear in the **+** menu.
+
+For two remote tmux sessions on one server, choose **SSH pair**. Enter an SSH config alias or user@host, enter two different tmux session names, and choose a profile. Pick two tiled windows or two tabs. Select **Create missing sessions on the server** only if you want Prism to start new sessions when needed. Choose **Review workspace**, adjust names and profiles, and select **Save & launch**. Prism uses your system SSH client, config and agent. Passwords, host verification and other SSH prompts stay in the terminal.
+
+**New workspace** can mix ordinary shells, local tmux, SSH, and explicit startup commands. Each tab can specify a local folder. A command runs at every launch and is stored as plain text in your preferences. Keep passwords and tokens out of it. **Save current layout** captures local folders, window positions, names, tab groups, active tabs, profiles, and launch instructions from saved tabs. It cannot infer commands typed into interactive shells, restore previous output, or preserve running processes. For that, use named tmux sessions on a host that remains running.
+
+**Open at startup** selects one workspace to open with the app. Hold Shift on launch or set `PRISM_SKIP_STARTUP=1` to bypass it. Launching from the menu adds windows alongside existing terminals. **+** opens an ordinary shell in the same local folder and profile. It never repeats a command or inherits a remote pairing.
 
 ## Linux and Windows
 
@@ -43,9 +55,15 @@ Use the menus next to + for window actions. Ctrl+Shift+T and Ctrl+Shift+N open a
 
 Use the link icon, choose permissions, then **Enable remotely**. The default address is https://app.terminalprism.com. Only use a trusted deployment. The default browser signs in by email code if necessary. Accept the session there within five minutes. Prism keeps checking while you sign in, then shows the accepting email in the tab toolbar and remote access panel. Check that it matches your account. **Linked** means approval succeeded. **Device connected** means a viewer completed the encrypted handshake. Renaming a window or tab updates the live viewer and the session list on devices with the private link. On another device open the private link from the accepted page or the desktop app and sign into the same account. Private links contain a secret. Never post one publicly. Remote control grants shell access. Disable it on the desktop to end remote access. The independent web project is https://github.com/Slingsh0t85/terminalprism-web-platform.
 
+### Reconnect a saved workspace
+
+Launch the workspace first. On each tab you want to remember, use the link button, select the permission level, enable **Reconnect this saved tab for 30 days**, then approve it in the web app. Use **Remember this private link on this browser** only on a trusted device. Both the desktop and web service must support remembered links. The standard one-hour pairing remains the default.
+
+Prism stores the proof and private link in macOS Keychain, Windows Credential Manager or Linux Secret Service. Linux and Windows require Python keyring and an available secure backend. The first running copy of each saved tab can reconnect, including on automatic startup. Changing the SSH target, tmux session, command or local directory requires another approval. Renaming the saved tab keeps the link. Closing a remembered tab takes it offline and preserves its approval. **Disable remote access** ends the approval and deletes the saved desktop link. **Revoke** in the web app also cancels access, including for a workspace you deleted. Allow one heartbeat for a running desktop to notice revocation.
+
 ## Verification
 
-Run `cargo build --locked`, `python3 Tests/core.py` on macOS or Linux and `node --test Tests/frontend.test.js` with Node 20 or newer. The PTY test uses a temporary home. The renderer test uses the real terminal parser with a simulated desktop bridge. Manually verify drag interactions, Mission Control, tmux and actual browser pairing before distribution.
+Run `cargo build --locked`, `python3 Tests/core.py` on macOS or Linux `python3 Tests/workspaces.py` and `node --test Tests/frontend.test.js Tests/editor.test.js Tests/workspace-link.test.js` with Node 20 or newer. The PTY test uses a temporary home. The renderer test uses the real terminal parser with a simulated desktop bridge. Manually verify drag interactions, Mission Control, tmux and actual browser pairing before distribution.
 
 ## Third-party components
 

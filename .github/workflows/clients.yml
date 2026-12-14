@@ -18,9 +18,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: cargo build --locked
-      - run: node --test Tests/frontend.test.js
+      - run: cargo test --locked
+      - run: node --test Tests/frontend.test.js Tests/editor.test.js Tests/workspace-link.test.js
       - if: runner.os != 'Windows'
-        run: python3 Tests/core.py
+        run: |
+          python3 Tests/core.py
+          python3 Tests/workspaces.py
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update

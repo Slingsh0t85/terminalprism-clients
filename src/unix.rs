@@ -1,3 +1,4 @@
+use crate::launch::{ssh_args, tmux_args, Launch};
 use std::os::unix::process::CommandExt;
 use std::{
     env,
@@ -24,7 +25,12 @@ fn dimensions(cols: u16, rows: u16) -> libc::winsize {
 }
 
 impl Pty {
-    pub fn start(cwd: &Path, tmux: bool, cols: u16, rows: u16) -> io::Result<(Self, File, File)> {
+    pub fn start(
+        cwd: &Path,
+        launch: &Launch,
+        cols: u16,
+        rows: u16,
+    ) -> io::Result<(Self, File, File)> {
         let (mut m, mut s) = (-1, -1);
         let mut size = dimensions(cols, rows);
         let mut name = [0; 1024];
@@ -50,14 +56,41 @@ impl Pty {
         let tty = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
             .to_string_lossy()
             .into_owned();
-        let mut cmd = if tmux {
-            let mut c = Command::new("tmux");
-            c.args(["new-session", "-c"]).arg(cwd);
-            c
-        } else {
-            let mut c = Command::new(env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into()));
-            c.arg("-l");
-            c
+        let mut cmd = match launch {
+            Launch::Ssh { host, tmux } => {
+                let mut cmd = Command::new("ssh");
+                cmd.args(ssh_args(host, tmux.as_ref()));
+                cmd
+            }
+            Launch::Tmux(session) => {
+                let mut cmd = Command::new("tmux");
+                let args = tmux_args(session.as_ref());
+                cmd.args(&args);
+                if args[0] == "new-session" {
+                    cmd.arg("-c").arg(cwd);
+                }
+                cmd
+            }
+            Launch::Shell | Launch::Command(_) => {
+                let shell = env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+                let mut cmd = Command::new(&shell);
+                cmd.env("SHELL", &shell);
+                match launch {
+                    Launch::Command(text)
+                        if Path::new(&shell).file_name().is_some_and(|f| f == "fish") =>
+                    {
+                        cmd.args(["-l", "-C", text]);
+                    }
+                    Launch::Command(text) => {
+                        // Run once, then leave an interactive prompt in this PTY.
+                        cmd.arg("-lic").arg(format!("{text}\n\nexec \"$SHELL\" -i"));
+                    }
+                    _ => {
+                        cmd.arg("-l");
+                    }
+                }
+                cmd
+            }
         };
         cmd.current_dir(cwd)
             .env("PWD", cwd)

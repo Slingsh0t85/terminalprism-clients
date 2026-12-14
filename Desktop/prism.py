@@ -1,9 +1,12 @@
 """Qt host for Linux and Windows. The Rust process owns every shell and tab."""
 import json
+import math
+import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QTimer, QUrl, Qt, Slot
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QPoint, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QCursor, QFontDatabase, QColor, QIcon, QDesktopServices
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings, QWebEngineProfile
@@ -21,7 +24,86 @@ class Page(QWebEnginePage):
         return main and url == INDEX
 
 
+class WorkspaceVault(QObject):
+    # Serialize OS prompts off the UI thread. This QObject stays private to the
+    # requesting view and is never registered as a WebChannel object.
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prism-vault")
+    completed = Signal(object)
+
+    def __init__(self, view):
+        super().__init__(view)
+        self.completed.connect(self.deliver, Qt.ConnectionType.QueuedConnection)
+
+    @staticmethod
+    def backend():
+        # Never use auto-discovery, chained backends or plaintext fallbacks.
+        if sys.platform == "win32":
+            from keyring.backends.Windows import WinVaultKeyring
+            store = WinVaultKeyring()
+            store.persist = "local machine"
+            return store
+        if sys.platform == "linux":
+            from keyring.backends.SecretService import Keyring
+            return Keyring()
+        raise RuntimeError("Unsupported secure store")
+
+    @staticmethod
+    def perform(action, key, value):
+        if not isinstance(key, str) or not re.fullmatch("[0-9a-fA-F]{64}", key):
+            raise ValueError
+        if action not in ("get", "put", "delete"):
+            raise ValueError
+        if action == "put" and (not isinstance(value, str) or len(value.encode()) > 4096):
+            raise ValueError
+        key = key.lower()
+        # Windows Credential Manager has one entry per target name.
+        service = "app.prismterm.desktop.workspace.v1." + key
+        store = WorkspaceVault.backend()
+        if action == "put":
+            store.set_password(service, key, value)
+            return "ok"
+        result = store.get_password(service, key)
+        if action == "delete":
+            if result is not None:
+                store.delete_password(service, key)
+            return "ok"
+        if result is None:
+            return ""
+        if not isinstance(result, str) or len(result.encode()) > 4096:
+            raise ValueError
+        return result
+
+    def submit(self, msg):
+        view = self.parent()
+        request = msg.get("request")
+        if not view.loaded or view.url() != INDEX or type(request) is not int or not 0 <= request < 2**53:
+            return
+        self.executor.submit(self.run, request, msg.get("action"), msg.get("key"), msg.get("value"))
+
+    def run(self, request, action, key, value):
+        reply = dict(event="vaultResult", request=request)
+        try:
+            reply["value"] = self.perform(action, key, value)
+        except Exception:
+            # Provider messages can contain sensitive data.
+            reply["error"] = "Could not access the system keyring. Check that it is installed and unlocked."
+        try:
+            self.completed.emit(reply)
+        except RuntimeError:
+            pass  # The tab was closed while the system prompt was open.
+
+    @Slot(object)
+    def deliver(self, reply):
+        view = self.parent()
+        if view.loaded and view.url() == INDEX:
+            view.send(reply)
+
+
 class Bridge(QObject):
+    def __init__(self, view):
+        super().__init__(view)
+        self.vault = WorkspaceVault(view)
+
     @Slot(str)
     def post(self, payload):
         view = self.parent()
@@ -32,6 +114,8 @@ class Bridge(QObject):
             for item in view.pending:
                 view.send(item)
             view.pending.clear()
+        elif op == "vault":
+            self.vault.submit(msg)
         elif op == "drag":
             app.begin_drag(view.window(), msg["tab"])
         elif op == "browser":
@@ -107,6 +191,10 @@ class Prism(QApplication):
         self.core.readyReadStandardOutput.connect(self.read)
         self.core.finished.connect(self.quit)
         self.aboutToQuit.connect(self.shutdown)
+        if self.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
+            environment = QProcessEnvironment.systemEnvironment()
+            environment.insert("PRISM_SKIP_STARTUP", "1")
+            self.core.setProcessEnvironment(environment)
         self.core.start(str(BINARY), [])
         if not self.core.waitForStarted():
             QMessageBox.critical(None, "Prism", "Build prism-core with cargo build --release first.")
@@ -117,6 +205,9 @@ class Prism(QApplication):
         self.core.waitForFinished(2000)
 
     def send(self, msg):
+        if msg.get("op") == "captureWorkspace":
+            msg["frames"] = {str(k): dict(x=w.x(), y=w.y(), width=w.width(), height=w.height())
+                             for k, w in self.windows.items()}
         self.core.write((json.dumps(msg) + "\n").encode())
 
     def read(self):
@@ -127,12 +218,48 @@ class Prism(QApplication):
             elif msg["id"] in self.views:
                 self.views[msg["id"]].send(msg)
 
+    def place_workspace(self, window, position, placement, bounds):
+        item = placement["windows"][position]
+        x, y = bounds.x(), bounds.y()
+        width, height = window.width(), window.height()
+        if placement["layout"] == "tile":
+            count = len(placement["windows"])
+            cols = math.ceil(math.sqrt(count))
+            rows = math.ceil(count / cols)
+            dx, dy = bounds.width() // cols, bounds.height() // rows
+            x += (position % cols) * dx + 3
+            y += (position // cols) * dy + 3
+            width, height = dx - 8, dy - 38
+        elif placement["layout"] == "saved" and isinstance(item.get("frame"), dict):
+            f = item["frame"]
+            if not all(isinstance(f.get(k), (int,float)) and abs(f[k]) < 1000000
+                       for k in ("x", "y", "width", "height")):
+                return
+            x, y, width, height = [int(f[k]) for k in ("x", "y", "width", "height")]
+            screen = self.screenAt(QPoint(x + width//2, y + height//2))
+            if screen:
+                bounds = screen.availableGeometry()
+        else:
+            x += 30 * (position % 9)
+            y += 30 * (position % 9)
+        width = min(bounds.width(), max(width, window.minimumWidth()))
+        height = min(bounds.height() - 32, max(height, window.minimumHeight()))
+        window.resize(width, height)
+        window.move(max(bounds.x(), min(x, bounds.right() - width + 1)),
+                    max(bounds.y(), min(y, bounds.bottom() - height - 31)))
+
     def layout_windows(self, data):
+        placement = data.get("placement", {})
+        positions = {w["id"]:i for i,w in enumerate(placement.get("windows", []))}
+        bounds = (self.screenAt(QCursor.pos()) or self.primaryScreen()).availableGeometry()
+        focus = None
         for info in data["windows"]:
             key, active = info["id"], info["active"]
             if key not in self.windows:
                 self.windows[key] = Window(key)
-                if self.drop is not None:
+                if key in positions:
+                    self.place_workspace(self.windows[key], positions[key], placement, bounds)
+                elif self.drop is not None:
                     self.windows[key].move(self.drop)
                     self.drop = None
             window = self.windows[key]
@@ -146,13 +273,17 @@ class Prism(QApplication):
                 if window.stack.indexOf(view) == -1:
                     window.stack.addWidget(view)
             window.stack.setCurrentWidget(self.views[active])
+            if key in positions:
+                window.show()
             if active == data["focus"]:
                 if window.isMinimized():
                     window.showNormal()
                 window.show()
-                window.raise_()
-                window.activateWindow()
-                self.views[active].setFocus()
+                focus = (window, self.views[active])
+        if focus:
+            focus[0].raise_()
+            focus[0].activateWindow()
+            focus[1].setFocus()
         for key in list(self.views):
             if str(key) not in data["tabs"]:
                 self.views.pop(key).deleteLater()

@@ -247,7 +247,8 @@ function editor(key) {
         draft.profiles.some((x) => !x.font.trim())
       )
         return toast('Choose a font and a unique name for each profile.');
-      post('save', { settings: draft });
+      // Profile editing may have overlapped a workspace change in another tab.
+      post('save', { settings: { ...config, default: draft.default, profiles: draft.profiles } });
       hide();
     };
   }

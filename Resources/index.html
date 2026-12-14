@@ -9,13 +9,14 @@
     <title>Prism</title>
     <link rel="stylesheet" href="Vendor/xterm.css" />
     <link rel="stylesheet" href="app.css" />
+    <link rel="stylesheet" href="workspaces.css" />
   </head>
   <body>
     <header id="bar">
       <div id="tabs"></div>
       <div class="pair">
         <button id="add" title="New tab in this directory"></button
-        ><button id="options" title="New window or tmux tab"></button>
+        ><button id="options" title="New window, tmux or saved workspace"></button>
       </div>
       <div id="space" title="Double-click to name this window"></div>
       <button id="profile" title="Change profile"></button>
@@ -33,6 +34,8 @@
     <script src="channel.js"></script>
     <script src="app.js"></script>
     <script src="profiles.js"></script>
+    <script src="workspaces.js"></script>
+    <script src="workspace-link.js"></script>
     <script src="link.js"></script>
   </body>
 </html>

@@ -1,3 +1,6 @@
+mod launch;
+mod workspace;
+use launch::Launch;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -36,6 +39,11 @@ struct Tab {
     name: String,
     tmux: bool,
     linked: bool,
+    workspace: Value,
+    #[serde(skip)]
+    spec: Value,
+    #[serde(skip)]
+    launch: Launch,
     #[serde(skip)]
     cwd: PathBuf,
     #[serde(skip)]
@@ -56,7 +64,7 @@ fn emit(message: Value) {
 
 impl Tab {
     fn start(&mut self, cols: u16, rows: u16) -> io::Result<()> {
-        let (pty, mut reader, mut writer) = Pty::start(&self.cwd, self.tmux, cols, rows)?;
+        let (pty, mut reader, mut writer) = Pty::start(&self.cwd, &self.launch, cols, rows)?;
         let id = self.id;
         let (input, rx) = mpsc::channel::<Vec<u8>>();
         thread::spawn(move || {
@@ -178,6 +186,13 @@ impl App {
                 title,
                 tmux,
                 linked: false,
+                workspace: Value::Null,
+                spec: json!({"kind":"shell"}),
+                launch: if tmux {
+                    Launch::tmux()
+                } else {
+                    Launch::default()
+                },
                 name: String::new(),
                 process: None,
             },
@@ -236,6 +251,23 @@ impl App {
             self.layout(new);
             return;
         }
+        if self.tabs.contains_key(&id) || (id == 0 && op == "launchWorkspace") {
+            let result = match op {
+                "save" | "saveWorkspaces" => Some(self.save_settings(&m)),
+                "launchWorkspace" => Some(self.launch_workspace(m["key"].as_str().unwrap_or(""))),
+                "captureWorkspace" => {
+                    self.snapshot(id, &m["frames"]);
+                    return;
+                }
+                _ => None,
+            };
+            if let Some(result) = result {
+                if let Err(text) = result {
+                    emit(json!({"event":"error","id":id,"text":text}));
+                }
+                return;
+            }
+        }
         let Some(t) = self.tabs.get_mut(&id) else {
             return;
         };
@@ -248,7 +280,7 @@ impl App {
                 if t.process.is_none() {
                     if let Err(err) = t.start(cols, rows) {
                         emit(
-                            json!({"event":"exit","id":id,"error":format!("Unable to launch {}: {err}",if t.tmux{"tmux"}else{"shell"})}),
+                            json!({"event":"exit","id":id,"error":format!("Unable to launch {}: {err}",match &t.launch {Launch::Ssh{..}=>"SSH",Launch::Tmux(_)=>"tmux",_=>"shell"})}),
                         )
                     }
                 }
@@ -321,31 +353,6 @@ impl App {
             }
             "linked" => t.linked = m["value"] == true,
             "profile" => t.profile = text.into(),
-            "save" => {
-                let data = &m["settings"];
-                let Some(profiles) = data["profiles"].as_array() else {
-                    return;
-                };
-                if !profiles.iter().any(|p| p["id"] == data["default"]) {
-                    return;
-                }
-                let tmp = self.path.with_extension("tmp");
-                let result = fs::create_dir_all(self.path.parent().unwrap())
-                    .and_then(|_| fs::write(&tmp, serde_json::to_vec_pretty(data).unwrap()))
-                    .and_then(|_| fs::rename(tmp, &self.path));
-                if let Err(err) = result {
-                    emit(
-                        json!({"event":"error","id":id,"text":format!("Could not save profiles: {err}")}),
-                    );
-                    return;
-                }
-                self.settings = data.clone();
-                for tab in self.tabs.values_mut() {
-                    if !profiles.iter().any(|p| p["id"] == tab.profile) {
-                        tab.profile = data["default"].as_str().unwrap().into();
-                    }
-                }
-            }
             _ => return,
         }
         self.layout(focus);
@@ -380,8 +387,20 @@ fn main() {
         );
     }
     let mut app = App::init();
-    let id = app.create(0, true, false);
-    app.layout(id);
+    let startup = app.settings["startupWorkspace"]
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    if startup.is_empty() || env::var("PRISM_SKIP_STARTUP").as_deref() == Ok("1") {
+        let id = app.create(0, true, false);
+        app.layout(id);
+    } else if let Err(text) = app.launch_workspace(&startup) {
+        let id = app.create(0, true, false);
+        app.layout(id);
+        emit(
+            json!({"event":"error","id":id,"text":format!("Could not open startup workspace. {text}")}),
+        );
+    }
     for line in io::stdin().lock().lines().map_while(Result::ok) {
         if let Ok(m) = serde_json::from_str(&line) {
             app.handle(m);

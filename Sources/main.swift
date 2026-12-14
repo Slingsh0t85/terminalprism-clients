@@ -49,7 +49,7 @@ final class PairingHandler: NSObject, WKScriptMessageHandlerWithReply {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     var payload = ["room": room, "proof": proof]
-    if let phase = body["phase"], ["connect", "ready", "label"].contains(phase) {
+    if let phase = body["phase"], ["connect", "ready", "label", "offline"].contains(phase) {
       payload["phase"] = phase
       if phase == "label", let sealed = body["sealed"], sealed.utf8.count <= 1517 {
         payload["sealed"] = sealed
@@ -133,6 +133,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     menu()
     core.executableURL = Bundle.main.executableURL!.deletingLastPathComponent()
       .appendingPathComponent("prism-core")
+    if NSEvent.modifierFlags.contains(.shift) {
+      var environment = ProcessInfo.processInfo.environment
+      environment["PRISM_SKIP_STARTUP"] = "1"
+      core.environment = environment
+    }
     core.standardInput = input
     core.standardOutput = output
     do { try core.run() } catch {
@@ -211,6 +216,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     if #available(macOS 14.0, *) { cfg.preferences.inactiveSchedulingPolicy = .none }
     cfg.userContentController.add(self, name: "prism")
     cfg.userContentController.addScriptMessageHandler(PairingHandler(), contentWorld: .page, name: "prismPair")
+    cfg.userContentController.addScriptMessageHandler(WorkspaceVault(), contentWorld: .page, name: "prismVault")
     let view = ShellView(frame: frame, configuration: cfg)
     view.tab = id
     view.navigationDelegate = self
@@ -239,6 +245,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     alert.runModal()
     post(["op": "close", "id": shell.tab])
   }
+  // Placement applies to the new windows once. Subsequent tab and profile updates leave them alone.
+  func placeWorkspace(_ placement: Message, _ window: TerminalWindow, _ key: Int, _ bounds: NSRect) {
+    guard let list = placement["windows"] as? [Message],
+      let i = list.firstIndex(where: { $0["id"] as? Int == key }) else { return }
+    var rect = window.frame
+    switch placement["layout"] as? String {
+    case "saved":
+      guard let frame = list[i]["frame"] as? [String: Double], let x = frame["x"], let y = frame["y"],
+        let w = frame["width"], let h = frame["height"], w > 0, h > 0 else { return }
+      rect = NSRect(x: x, y: y, width: w, height: h)
+    case "tile":
+      let cols = Int(ceil(sqrt(Double(list.count))))
+      let rows = (list.count + cols - 1) / cols
+      let width = bounds.width / CGFloat(cols), height = bounds.height / CGFloat(rows)
+      rect = NSRect(x: bounds.minX + CGFloat(i % cols) * width,
+        y: bounds.maxY - CGFloat(i / cols + 1) * height, width: width, height: height).insetBy(dx: 3, dy: 3)
+    default: return
+    }
+    let screen = NSScreen.screens.first(where: { NSMouseInRect(NSPoint(x:rect.midX,y:rect.midY),$0.frame,false) })?.visibleFrame ?? bounds
+    rect.size.width = min(max(rect.width, window.minSize.width), screen.width)
+    rect.size.height = min(max(rect.height, window.minSize.height), screen.height)
+    rect.origin.x = max(screen.minX, min(screen.maxX - rect.width, rect.minX))
+    rect.origin.y = max(screen.minY, min(screen.maxY - rect.height, rect.minY))
+    window.setFrame(rect, display: false)
+  }
   func handle(_ m: Message) {
     guard m["event"] as? String == "layout", let list = m["windows"] as? [Message],
       let tabs = m["tabs"] as? [String: Message]
@@ -247,10 +278,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       return
     }
     let focus = m["focus"] as? Int
+    let bounds = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame
+    let placement = m["placement"] as? Message
+    refreshWorkspaceMenu(m["settings"] as? Message)
     for item in list {
       let id = item["id"] as! Int
       let active = item["active"] as! Int
+      let isNew = windows[id] == nil
       let w = windows[id] ?? makeWindow(id)
+      if isNew, let placement, let bounds { placeWorkspace(placement, w, id, bounds) }
       let t = tabs[String(active)]!
       let name = item["name"] as! String
       let tab = t["name"] as! String
@@ -267,11 +303,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         w.makeFirstResponder(view)
       }
       w.active = active
+      if isNew && focus != active { w.orderFront(nil) }
       if focus == active {
         if w.isMiniaturized { w.deminiaturize(nil) }
         w.makeKeyAndOrderFront(nil)
         w.makeFirstResponder(view)
       }
+    }
+    if placement != nil, let focus, let target = windows.values.first(where: { $0.active == focus }) {
+      target.makeKeyAndOrderFront(nil)
     }
     for (k, w) in windows where !list.contains(where: { $0["id"] as? Int == k }) {
       w.delegate = nil
@@ -314,6 +354,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       v.loaded = true
       v.pending.forEach { v.send($0) }
       v.pending = []
+    case "captureWorkspace":
+      var frames = [String:Message]()
+      for (key, window) in windows {
+        let f = window.frame
+        frames[String(key)] = ["x":f.minX, "y":f.minY, "width":f.width, "height":f.height]
+      }
+      post(["op":op, "id":v.tab, "frames":frames])
     case "browser":
       if let raw = m["url"] as? String, let url = URL(string: raw),
         url.scheme == "https", url.user == nil, url.password == nil,
@@ -406,6 +453,29 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     }
   }
 
+  var workspaceMenu: NSMenu?
+  var workspaceItems = [String]()
+  func refreshWorkspaceMenu(_ settings: Message?) {
+    guard let menu = workspaceMenu else { return }
+    let list = settings?["workspaces"] as? [Message] ?? []
+    let keys = list.map { ($0["id"] as? String ?? "") + "|" + ($0["name"] as? String ?? "") }
+    if keys == workspaceItems { return }
+    workspaceItems = keys
+    while menu.numberOfItems > 1 { menu.removeItem(at: 1) }
+    if !list.isEmpty { menu.addItem(.separator()) }
+    for (index, ws) in list.enumerated() {
+      guard let key = ws["id"] as? String, let name = ws["name"] as? String else { continue }
+      let item = menu.addItem(withTitle:name, action:#selector(openWorkspace(_:)), keyEquivalent:index < 9 ? String(index + 1) : "")
+      item.target = self
+      item.keyEquivalentModifierMask = [.command, .shift]
+      item.representedObject = key
+    }
+  }
+  @objc func openWorkspace(_ item: NSMenuItem) {
+    guard let key = item.representedObject as? String else { return }
+    let tab = (NSApp.keyWindow as? TerminalWindow)?.active ?? windows.values.first?.active ?? 0
+    post(["op":"launchWorkspace", "id":tab, "key":key])
+  }
   @objc func action(_ item: NSMenuItem) {
     guard let name = item.representedObject as? String else { return }
     if let w = NSApp.keyWindow as? TerminalWindow {
@@ -456,6 +526,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     file.addItem(.separator())
     item(file, "Close Tab", "close", "w")
     item(file, "Close Window", "closeWindow", "w", shift)
+    let saved = group("Workspaces")
+    workspaceMenu = saved
+    item(saved, "Saved Workspaces…", "workspaces", "b", shift)
     let edit = group("Edit")
     for (title, sel, key) in [
       ("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),

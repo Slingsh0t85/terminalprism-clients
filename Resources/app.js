@@ -12,11 +12,13 @@ const paths = {
   tmux: 'M2 4h20v16H2z M12 4v16M12 12h10',
   settings: 'M4 7h5m4 0h7M4 17h10m4 0h2M9 5h4v4H9zM14 15h4v4h-4z',
   edit: 'm4 16 13-13 4 4-13 13-5 1z M14 6l4 4',
+  workspace: 'M3 4h18v16H3z M12 4v16M12 12h9',
   split: 'M13 3h8v8M21 3 10 14M10 5H4v15h15v-6',
   up: 'm6 15 6-6 6 6',
   star: 'm12 3 3 6 6 1-4.5 4.5 1 6-5.5-3-5.5 3 1-6L3 10l6-1z',
 };
-const icon = (k) => '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[k] + '"/></svg>';
+const icon = (k) =>
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="' + paths[k] + '"/></svg>';
 const esc = (s) =>
   String(s ?? '').replace(
     /[&<>"']/g,
@@ -298,8 +300,12 @@ function chromeBar() {
 function renderLink() {
   const link = $('link');
   link.classList.toggle('live', !!remote && remote.status !== 'Waiting for approval');
-  link.title = remote ? remote.status + (remote.email ? ' · ' + remote.email : '') : 'Enable remotely';
-  link.innerHTML = icon('link') + (remote ? '<span class="cut">' + esc(remote.email || remote.status) + '</span>' : '');
+  link.title = remote
+    ? remote.status + (remote.email ? ' · ' + remote.email : '')
+    : 'Enable remotely';
+  link.innerHTML =
+    icon('link') +
+    (remote ? '<span class="cut">' + esc(remote.email || remote.status) + '</span>' : '');
 }
 $('bar').onmousedown = (e) => {
   if (e.button === 0 && !e.target.closest('button'))
@@ -327,9 +333,21 @@ $('options').onclick = () =>
         : [[icon('tmux'), 'New tmux tab', () => action('tmux'), platform === 'mac' ? '⇧⌘T' : '']]),
       [icon('terminal'), 'New default window', () => action('fresh')],
       '<hr>',
+      [icon('workspace'), 'Saved Workspaces…', workspaces, platform === 'mac' ? '⇧⌘B' : 'Ctrl ⇧ B'],
+      ...(config.workspaces || [])
+        .slice(0, 3)
+        .map((ws, i) => [
+          icon('up'),
+          ws.name,
+          () => launchWorkspace(ws.id),
+          (platform === 'mac' ? '⇧⌘' : 'Ctrl ⇧ ') + (i + 1),
+        ]),
+      '<hr>',
       [icon('edit'), 'Rename tab…', () => rename()],
       [icon('window'), 'Name window…', () => rename(true)],
-      ...(win.tabs.length > 1 ? [[icon('split'), 'Move tab to new window', () => action('split')]] : []),
+      ...(win.tabs.length > 1
+        ? [[icon('split'), 'Move tab to new window', () => action('split')]]
+        : []),
       [icon('settings'), 'Edit profiles…', () => action('profiles')],
     ],
     $('add').getBoundingClientRect().x,
@@ -344,7 +362,7 @@ $('link').onclick = () => linkPanel();
 
 function closeTab(key) {
   const close = () => {
-    if (key === id) remote?.stop();
+    if (key === id) remote?.suspend();
     post('close', { id: key });
   };
   if (state.tabs[key].linked)
@@ -356,6 +374,13 @@ function closeTab(key) {
       true,
     );
   else close();
+}
+function launchWorkspace(key) {
+  hide();
+  post('launchWorkspace', { key });
+}
+function saveWorkspaceSettings(settings, launchKey = '') {
+  post('saveWorkspaces', { settings, key: launchKey });
 }
 function action(a) {
   if (!term) return;
@@ -394,6 +419,9 @@ function action(a) {
       break;
     case 'split':
       post('place', { target: 0 });
+      break;
+    case 'workspaces':
+      workspaces();
       break;
     case 'profiles':
       editor(tab.profile);
@@ -452,6 +480,17 @@ document.addEventListener(
       e.preventDefault();
       hide();
       return;
+    }
+    const shortcut = platform === 'mac' ? e.metaKey && e.shiftKey : e.ctrlKey && e.shiftKey;
+    if (shortcut && !e.altKey && panel.hidden) {
+      const number = /^Digit[1-9]$/.test(e.code) && Number(e.code.slice(-1));
+      const workspace = number && config.workspaces?.[number - 1];
+      if (workspace || e.code === 'KeyB') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        if (!e.repeat) workspace ? launchWorkspace(workspace.id) : workspaces();
+        return;
+      }
     }
     if (e.ctrlKey && e.key === 'Tab') {
       e.preventDefault();
@@ -558,7 +597,10 @@ function receive(m) {
       config = m.settings || defaults();
       profile = getProfile(tab.profile);
       chromeBar();
-      if (!term) start();
+      if (!term) {
+        start();
+        if (tab.workspace) restoreWorkspaceLink();
+      } else if (tab.workspace) checkWorkspaceIdentity();
       if (lastTheme !== JSON.stringify(profile)) {
         lastTheme = JSON.stringify(profile);
         applyTheme();
@@ -576,11 +618,23 @@ function receive(m) {
     }
     case 'exit':
       ended = true;
-      remote?.stop();
-      term.write('\r\n\x1b[2m[' + (m.error || 'Session ended') + ' · Press Enter to close]\x1b[0m\r\n');
+      remote?.suspend();
+      term.write(
+        '\r\n\x1b[2m[' + (m.error || 'Session ended') + ' · Press Enter to close]\x1b[0m\r\n',
+      );
       term.onKey(({ domEvent: e }) => {
         if (e.key === 'Enter') post('close');
       });
+      break;
+    case 'workspaceSnapshot':
+      editWorkspace(m.workspace);
+      break;
+    case 'workspacesSaved':
+      hide();
+      toast('Workspaces saved');
+      break;
+    case 'vaultResult':
+      handleVaultResult(m);
       break;
     case 'error':
       toast(m.text);

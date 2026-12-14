@@ -1,0 +1,214 @@
+.ws-list {
+  width: min(560px, 96vw);
+}
+.ws-head {
+  margin-bottom: 10px;
+}
+.ws-head [data-cancel] {
+  padding: 6px;
+}
+.ws-actions,
+.ws-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 13px;
+}
+.ws-actions button {
+  flex: auto;
+}
+.ws-entry {
+  gap: 2px;
+}
+.ws-entry strong {
+  font-weight: 580;
+}
+.ws-entry small {
+  display: block;
+  margin-top: 3px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.ws-dots {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ws-entry .ws-open {
+  color: var(--accent);
+  background: var(--tint);
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 6px;
+}
+.ws-entry [data-edit] {
+  color: var(--soft);
+}
+.ws-entry [data-edit]:hover {
+  color: var(--fg);
+}
+.ws-pair-row {
+  margin: 12px 0;
+}
+.ws-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.ws-check input[type='checkbox'] {
+  margin: 0;
+}
+.ws-editor {
+  width: min(742px, 96vw);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+.ws-editor button:disabled {
+  opacity: 0.42;
+}
+.ws-editor .ws-head,
+.ws-editor footer {
+  padding: 12px 17px;
+  margin: 0;
+}
+.ws-editor footer {
+  gap: 6px;
+  border-top: 1px solid var(--line);
+}
+.ws-body {
+  overflow: auto;
+}
+.ws-general {
+  padding: 0 17px 13px;
+  gap: 13px;
+  align-items: flex-end;
+}
+.ws-general .ws-check {
+  min-height: 32px;
+}
+.ws-editor .ws-warning {
+  padding: 8px 17px;
+  color: var(--fg);
+  background: var(--tint);
+  margin: 0;
+}
+.ws-split {
+  display: grid;
+  grid-template-columns: clamp(150px, 28%, 214px) minmax(0, 1fr);
+  border-top: 1px solid var(--line);
+}
+.ws-split aside {
+  min-height: 240px;
+  max-height: min(410px, 70vh);
+  overflow: auto;
+}
+.ws-split aside .item {
+  font-size: 12px;
+  gap: 8px;
+  padding: 7px 8px 7px 15px;
+}
+.ws-split .ws-window {
+  color: var(--soft);
+  gap: 0;
+  padding: 3px 0;
+}
+.ws-window button {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 5px;
+}
+.ws-window [data-window] {
+  justify-content: flex-start;
+}
+.ws-split #ws-add-window {
+  margin: 10px 0 0;
+  padding-left: 5px;
+  color: var(--accent);
+}
+.ws-fields {
+  padding: 15px 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+.ws-fields .row {
+  align-items: flex-end;
+}
+.ws-fields button {
+  font-size: 12px;
+}
+.ws-fields p {
+  margin: -3px 0 0;
+}
+.ws-fields .ws-tools {
+  align-items: center;
+  padding-top: 7px;
+  margin: auto 0 0;
+}
+.ws-tools button {
+  padding: 5px;
+}
+#ws-command {
+  font-family: ui-monospace, monospace;
+}
+@media (max-width: 580px) {
+  .ws-editor .ws-head,
+  .ws-editor footer,
+  .ws-fields {
+    padding: 10px;
+  }
+  .ws-general {
+    padding: 0 10px 10px;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
+  .ws-general .grow {
+    min-width: 140px;
+  }
+  .ws-split aside {
+    padding: 6px;
+  }
+  .ws-window [data-add] {
+    min-width: 24px;
+  }
+  .ws-fields .row {
+    flex-wrap: wrap;
+  }
+  .ws-fields .grow {
+    min-width: 100px;
+  }
+  .ws-tools .grow {
+    display: none;
+  }
+}
+@media (max-width: 435px) {
+  .ws-editor .ws-head small,
+  .ws-entry kbd {
+    display: none;
+  }
+  .ws-split {
+    display: block;
+  }
+  .ws-split aside {
+    min-height: 0;
+    max-height: 130px;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .ws-editor footer {
+    flex-wrap: wrap;
+  }
+}
+.ws-order {
+  gap: 0;
+}
+.ws-order button,
+.ws-fields #ws-remove-window {
+  min-height: 32px;
+  padding: 5px;
+}

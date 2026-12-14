@@ -9,7 +9,7 @@ mkdir -p "$app/MacOS" "$app/Resources" .build
 cp Resources/Info.plist "$app/"
 cp -R Resources/* "$app/Resources/"
 cp target/release/prism-core "$app/MacOS/"
-swiftc -module-cache-path .build/cache -O Sources/main.swift -o "$app/MacOS/Prism"
+swiftc -module-cache-path .build/cache -O Sources/main.swift Sources/WorkspaceVault.swift -o "$app/MacOS/Prism"
 codesign --force --sign - "$bundle"
 codesign --verify --strict "$bundle"
 echo "Built $bundle"

@@ -1,11 +1,18 @@
 'use strict';
 function linkPanel() {
   if (remote) return remote.panel();
+  if (typeof restoringLink !== 'undefined' && restoringLink)
+    return toast('Checking saved remote access…');
   if (ended) return toast('This session has ended.');
   if (!crypto.subtle) return toast('Encryption is unavailable in this web view.');
   show(
     '<h2>Remote access</h2><p>Accept this terminal in your browser. You can connect from another device signed into the same account with the private link. Access lasts up to one hour.</p>' +
       '<label>Permissions<select id="mode"><option value="read">View only</option><option value="control">View and control this shell</option></select></label><br>' +
+      (workspaceKey
+        ? '<label><input type="checkbox" id="rememberTab"> Reconnect this saved tab for 30 days</label><p>Each launch shares the new shell with the same permission. Revoke access here or in your browser.</p>'
+        : tab.workspace
+          ? '<p>Reconnect is unavailable. Check your system keychain or relaunch the saved workspace.</p>'
+          : '') +
       '<details><summary>Web app address</summary><label>Trusted HTTPS site<input id="site"></label><p>Only use a site you trust. Its code can read your session.</p></details>' +
       '<footer><button data-cancel>Cancel</button><button class="primary" id="make">Enable remotely</button></footer>',
     'link',
@@ -18,17 +25,23 @@ function linkPanel() {
       const control = $('mode').value === 'control';
       $('make').disabled = true;
       if (config.site !== site.href) post('save', { settings: { ...config, site: site.href } });
-      await beginLink(site, control);
+      const key = $('rememberTab')?.checked ? workspaceKey : '';
+      if (key && site.origin !== 'https://app.terminalprism.com') {
+        $('make').disabled = false;
+        return toast('Remembered links require app.terminalprism.com.');
+      }
+      await beginLink(site, control, key);
     } catch {
       toast('Could not start pairing. Check the HTTPS web app address.');
       if ($('make')) $('make').disabled = false;
     }
   };
 }
-async function beginLink(site, control) {
-  const room = PrismChannel.roomId(),
-    secret = PrismChannel.random(32),
-    proof = PrismChannel.random(32);
+async function beginLink(site, control, key = '', saved = null) {
+  const persistent = !!key;
+  const room = saved?.room || PrismChannel.roomId(),
+    secret = saved?.secret || PrismChannel.random(32),
+    proof = saved?.proof || PrismChannel.random(32);
   const challenge = PrismChannel.encode(
     new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(proof))),
   );
@@ -36,30 +49,33 @@ async function beginLink(site, control) {
     Array.from([win.name, title(tab)].filter(Boolean).join(' · '))
       .slice(0, 200)
       .join('');
+  if (persistent && (workspaceKey !== key || ended || remote)) return;
   let label = currentLabel();
   const deadline = Date.now() + 5 * 60000;
   const accept = new URL(site);
   accept.hash = new URLSearchParams({
     enable: challenge,
+    ...(persistent ? { persistent: '1' } : {}),
     deadline: String(deadline),
     room,
     secret,
     label,
     mode: control ? 'control' : 'view',
   });
-  let stage = 'pending',
+  let stage = saved ? 'reconnecting' : 'pending',
     channel,
     active = false,
     stopped = false,
     linked = false,
-    email = '',
+    email = saved?.email || '',
     problem = '',
     timeout,
     readyTimer,
     labelTimer,
     syncing = false,
     savedLabel = '',
-    until = deadline;
+    leaseUntil = 0,
+    until = saved?.expires || deadline;
   async function api(action, extras = {}) {
     const native = window.webkit?.messageHandlers?.prismPair;
     const payload = { room, proof, ...extras };
@@ -77,7 +93,7 @@ async function beginLink(site, control) {
     if (!res.ok) throw Error('HTTP ' + res.status);
     return res.json();
   }
-  function stop(reason = 'Remote access disabled') {
+  function stop(reason = 'Remote access disabled', suspend = false) {
     if (stopped) return;
     stopped = true;
     active = false;
@@ -86,7 +102,15 @@ async function beginLink(site, control) {
     clearTimeout(labelTimer);
     clearInterval(expiration);
     channel?.stop();
-    api('disable').catch(() => {});
+    if (suspend && persistent && (saved || linked)) {
+      api('check', { phase: 'offline' }).catch(() => {});
+    } else {
+      api('disable').catch(() => {});
+      if (persistent)
+        workspaceVault('delete', key).catch(() =>
+          toast('Check your system keychain and revoke this link in the browser.'),
+        );
+    }
     remote = null;
     post('linked', { value: false });
     renderLink();
@@ -94,6 +118,9 @@ async function beginLink(site, control) {
     toast(reason);
   }
   const expiration = setInterval(() => {
+    if (persistent && linked && leaseUntil && Date.now() >= leaseUntil && channel) {
+      channel.stop('Approval check timed out');
+    }
     if (Date.now() >= until)
       stop(linked ? 'Remote access expired' : 'Pairing expired. Enable remotely to try again.');
     else if (stage === 'pending' && openPanel === 'link' && $('countdown'))
@@ -134,7 +161,12 @@ async function beginLink(site, control) {
     if (stopped || session !== channel) return;
     try {
       const result = await api('check', { phase: 'ready' });
-      if (result.pending && session === channel) stop('Session expired');
+      if (stopped || session !== channel) return;
+      if (result.pending) return stop('Remote access revoked or expired');
+      if (persistent && result.ok) {
+        leaseUntil = Date.now() + 70000;
+        readyTimer = setTimeout(() => announce(session), 20000);
+      }
     } catch {
       if (!stopped && session === channel) readyTimer = setTimeout(() => announce(session), 2500);
     }
@@ -146,6 +178,7 @@ async function beginLink(site, control) {
   }
   function connect(auth) {
     until = auth.expires;
+    leaseUntil = Date.now() + 70000;
     const session = PrismChannel.connect({
       role: 'host',
       room,
@@ -181,6 +214,7 @@ async function beginLink(site, control) {
           active &&
           control &&
           Date.now() < until &&
+          (!persistent || Date.now() < leaseUntil) &&
           m.type === 'input' &&
           typeof m.text === 'string' &&
           m.text.length <= 32768
@@ -188,7 +222,8 @@ async function beginLink(site, control) {
           input(m.text);
       },
       onClose() {
-        if (stopped) return;
+        if (stopped || session !== channel) return;
+        clearTimeout(readyTimer);
         active = false;
         channel = null;
         update('reconnecting');
@@ -205,7 +240,7 @@ async function beginLink(site, control) {
       if (stopped) return;
       if (Date.now() >= until) return stop(linked ? 'Remote access expired' : 'Pairing expired');
       if (auth.pending) {
-        if (linked) return stop('Session expired');
+        if (linked || saved) return stop('Remote access revoked or expired');
         if (problem) {
           problem = '';
           update('pending');
@@ -215,8 +250,37 @@ async function beginLink(site, control) {
       }
       if (!auth.protocol || !auth.relay || !(auth.expires > Date.now()))
         throw Error('Invalid response');
+      if (persistent !== Boolean(auth.persistent))
+        return stop('The web app did not confirm the requested link duration. Pair again.');
+      if (
+        persistent &&
+        (!auth.email ||
+          auth.expires > Date.now() + 31 * 86400000 ||
+          (saved && (saved.email !== auth.email || saved.expires !== auth.expires)))
+      )
+        return stop('The saved account or expiration changed. Pair again.');
       problem = '';
       if (!linked) {
+        if (persistent && !saved) {
+          try {
+            await workspaceVault(
+              'put',
+              key,
+              JSON.stringify({
+                key,
+                room,
+                secret,
+                proof,
+                control,
+                email: auth.email,
+                expires: auth.expires,
+              }),
+            );
+          } catch {
+            return stop('Cannot save remote access. Check your system keychain.');
+          }
+          if (stopped || ended || workspaceKey !== key) return;
+        }
         linked = true;
         email = auth.email || '';
         post('linked', { value: true });
@@ -231,7 +295,7 @@ async function beginLink(site, control) {
         /HTTP \d{3}|Network error -?\d+|Invalid desktop pairing request|Invalid response/,
       );
       problem = (detail ? detail[0] + '. ' : '') + 'Cannot reach the web app. Retrying…';
-      update(linked ? 'reconnecting' : 'pending');
+      update(linked || saved ? 'reconnecting' : 'pending');
       timeout = setTimeout(check, 3000);
     }
   }
@@ -253,6 +317,13 @@ async function beginLink(site, control) {
         (control ? 'View and control' : 'View only') +
         '</p>' +
         (email ? '<p>Linked to <strong>' + esc(email) + '</strong></p>' : '') +
+        (persistent
+          ? '<p>Reconnects on launch' +
+            (linked || saved
+              ? ' until ' + new Date(until).toLocaleString()
+              : ' for 30 days after approval') +
+            '.</p>'
+          : '') +
         (problem ? '<p role="alert">' + esc(problem) + '</p>' : '') +
         (waiting
           ? '<p>Sign in and choose Accept terminal in your browser. Checking automatically for <strong id="countdown">' +
@@ -280,12 +351,20 @@ async function beginLink(site, control) {
   }
   remote = {
     stop,
+    persistent,
+    suspend: () => stop('Session closed', true),
     rename,
     get email() {
       return email;
     },
     get status() {
-      return linked ? (active ? 'Device connected' : 'Linked') : 'Waiting for approval';
+      return linked
+        ? active
+          ? 'Device connected'
+          : 'Linked'
+        : saved
+          ? 'Reconnecting'
+          : 'Waiting for approval';
     },
     panel: display,
     output: (data) => {
@@ -296,8 +375,10 @@ async function beginLink(site, control) {
     },
   };
   renderLink();
-  display();
-  post('browser', { url: accept.href });
+  if (!saved) {
+    display();
+    post('browser', { url: accept.href });
+  }
   void check();
 }
 boot();
