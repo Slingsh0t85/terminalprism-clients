@@ -58,7 +58,6 @@ button {
   min-height: 29px;
 }
 button:hover,
-.tab:hover,
 .item.mark {
   background: var(--hover);
   color: var(--fg);
@@ -101,27 +100,41 @@ header button {
 }
 #tabs {
   display: flex;
-  min-width: 64px;
+  min-width: 150px;
   overflow: auto;
   scrollbar-width: none;
-  gap: 3px;
+  gap: 5px;
 }
 #tabs::-webkit-scrollbar {
   display: none;
 }
 .tab {
   border-radius: 7px;
-  flex: 0 1 175px;
-  min-width: 112px;
-  gap: 8px;
-  height: 29px;
-  padding: 0 5px 0 10px;
+  flex: 0 1 230px;
+  width: 230px;
+  min-width: 166px;
+  gap: 3px;
+  height: 31px;
+  padding: 0 4px 0 10px;
   position: relative;
+  background: color-mix(in srgb, var(--tab-accent) 16%, var(--tab-bg));
+  color: color-mix(in srgb, var(--tab-fg) 86%, var(--tab-bg));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tab-accent) 36%, var(--tab-bg));
+}
+.tab:hover {
+  background: color-mix(in srgb, var(--tab-accent) 24%, var(--tab-bg));
 }
 .tab.current {
-  color: var(--fg);
-  background: var(--bg);
-  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--tab-fg);
+  font-weight: 620;
+  background: var(--tab-bg);
+  box-shadow:
+    inset 0 0 0 1px var(--tab-accent),
+    inset 0 -3px 0 var(--tab-accent);
+}
+.tab > svg {
+  color: var(--tab-accent);
+  margin-right: 4px;
 }
 .tab span,
 #space,
@@ -135,18 +148,56 @@ header button {
   flex: 1;
 }
 .tab button {
-  padding: 3px;
-  min-height: 0;
-  opacity: 0;
+  flex: none;
+  padding: 4px;
+  min-height: 24px;
+  gap: 2px;
+  border-radius: 5px;
 }
-.tab:hover button {
+.tab button:hover {
+  background: color-mix(in srgb, var(--tab-fg) 14%, transparent);
+  color: var(--tab-fg);
+}
+.tab .tab-close {
+  opacity: 0.55;
+}
+.tab:hover .tab-close,
+.tab-close:focus-visible {
   opacity: 1;
+}
+.tab .tab-profile {
+  padding-inline: 5px 2px;
+}
+.tab-profile .dot {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--tab-fg) 30%, transparent);
 }
 .tab svg {
   width: 14px;
   height: 14px;
 }
-.tab button svg,
+.tab .tab-link {
+  color: #90949e;
+}
+.link-owner {
+  margin: 6px 10px 10px;
+  overflow-wrap: anywhere;
+}
+.tab .tab-link.live {
+  background: #103e30;
+  color: #75f1b2;
+}
+.tab .tab-link.live:hover {
+  background: #196044;
+}
+.tab .tab-link.viewing::after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #71ffac;
+}
+.tab .tab-close svg,
+.tab .tab-profile svg,
 #options svg,
 #profile svg {
   width: 12px;
@@ -211,19 +262,19 @@ header button {
   border-radius: 50%;
   background: #62f3a5;
 }
-.card.link [hidden] {
+.card:is(.link, .windowSetup) [hidden] {
   display: none;
 }
-.card.link p {
+.card:is(.link, .windowSetup) p {
   overflow-wrap: anywhere;
 }
-.card.link .code-fields {
+.card:is(.link, .windowSetup) .code-fields {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 10px;
   margin-bottom: 12px;
 }
-.card.link .link-actions {
+.card:is(.link, .windowSetup) .link-actions {
   flex-wrap: wrap;
   gap: 7px;
 }
@@ -399,7 +450,7 @@ label > select {
 }
 .editor .grid {
   display: grid;
-  grid-template-columns: minmax(136px, 28%) 1fr;
+  grid-template-columns: minmax(136px, 28%) minmax(0, 1fr);
 }
 aside {
   border-right: 1px solid var(--line);
@@ -415,6 +466,7 @@ aside .chosen {
 }
 .fields {
   padding: 17px 20px;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
   display: grid;
   gap: 14px;
@@ -492,11 +544,20 @@ code {
   .mac header {
     padding-left: 78px;
   }
-  .tab {
-    min-width: 88px;
+  #profile span,
+  #link span,
+  #space {
+    display: none;
   }
   #profile {
-    max-width: 105px;
+    padding-inline: 5px;
+    margin-left: auto;
+  }
+  #tabs {
+    min-width: 156px;
+  }
+  .tab {
+    min-width: 156px;
   }
   .fields {
     padding: 12px;
@@ -507,4 +568,64 @@ code {
   .colors label {
     font-size: 10px;
   }
+}
+
+.type-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+#browseFonts {
+  margin-top: 18px;
+}
+.type-actions {
+  flex-wrap: wrap;
+}
+.type-actions .hint {
+  min-width: 115px;
+}
+.type-dialog {
+  color: var(--fg);
+  width: min(490px, 94vw);
+}
+.type-dialog::backdrop {
+  background: #05070c99;
+}
+.type-dialog label {
+  padding: 6px 0;
+}
+.type-dialog label span.cut {
+  max-width: 56%;
+  color: var(--soft);
+}
+#filterFonts {
+  margin: 12px 0;
+}
+#fontList {
+  height: min(48vh, 390px);
+  overflow: auto;
+}
+.font-choice {
+  display: grid;
+  width: 100%;
+  text-align: left;
+  grid-template-columns: 36% minmax(0, 1fr);
+  padding: 9px;
+  min-height: 42px;
+}
+.font-choice[aria-pressed='true'] {
+  color: var(--accent);
+  background: var(--tint);
+}
+.font-choice span:first-child {
+  font-size: 12px;
+}
+.editor .preview {
+  max-height: 148px;
+  overflow: auto;
+}
+.editor footer {
+  position: sticky;
+  bottom: 0;
+  background: var(--bg);
 }

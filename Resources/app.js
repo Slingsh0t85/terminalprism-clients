@@ -155,23 +155,38 @@ function rename(windowName = false, target = id) {
     if (e.key === 'Enter') $('saveName').click();
   };
 }
-function picker(target = id) {
-  menu([
-    '<h3>Apply profile</h3>',
-    ...config.profiles.map((p) => [
-      dot(p),
-      p.name,
-      () => post('profile', { id: target, text: p.id }),
-      p.id === state.tabs[target].profile ? '✓' : p.id === config.default ? 'Default' : '',
-    ]),
-    '<hr>',
+function picker(target = id, anchor) {
+  const whole = target === null;
+  const current = whole
+    ? win.tabs.every((k) => state.tabs[k].profile === tab.profile)
+      ? tab.profile
+      : null
+    : state.tabs[target].profile;
+  const windowId = win.id;
+  menu(
     [
-      icon('settings'),
-      'Edit profiles…',
-      () => editor(state.tabs[target].profile),
-      platform === 'mac' ? '⌘,' : '',
+      whole
+        ? '<h3>Apply to every tab in this window</h3>'
+        : '<h3>Apply to ' + esc(title(state.tabs[target])) + '</h3>',
+      ...config.profiles.map((p) => [
+        dot(p),
+        p.name,
+        () =>
+          whole
+            ? post('windowProfile', { window: windowId, text: p.id })
+            : post('profile', { id: target, text: p.id }),
+        p.id === current ? '✓' : p.id === config.default ? 'Default' : '',
+      ]),
+      '<hr>',
+      [
+        icon('settings'),
+        'Edit profiles…',
+        () => editor(current || tab.profile),
+        platform === 'mac' ? '⌘,' : '',
+      ],
     ],
-  ]);
+    anchor,
+  );
 }
 function sessions() {
   show(
@@ -236,27 +251,94 @@ function sessions() {
   $('query').oninput = list;
   list();
 }
+function tabConnectionMenu(anchor) {
+  const session = remote;
+  if (!session?.linked) return linkPanel();
+  const current = (callback) => () => {
+    if (session === remote) callback();
+  };
+  menu(
+    [
+      '<h3>Tab · ' +
+        esc(session.status) +
+        '</h3><p class="link-owner">' +
+        esc(session.email) +
+        '</p>',
+      ...(win.share
+        ? ['<p class="link-owner">Ending this tab link leaves window access in place.</p>']
+        : []),
+      ...(session.active || session.status === 'Waiting for viewer access code'
+        ? [[icon('link'), 'Disconnect viewer', current(() => session.command('disconnect'))]]
+        : []),
+      [icon('settings'), 'Link details…', current(() => session.panel())],
+      '<hr>',
+      [
+        icon('close'),
+        session.persistent ? 'Revoke saved tab access' : 'End tab access',
+        current(() => session.stop()),
+      ],
+    ],
+    anchor,
+  );
+}
 function chromeBar() {
   const tabs = $('tabs');
   const html = win.tabs
     .map((key) => {
       const t = state.tabs[key],
         p = getProfile(t.profile);
+      const linked = t.linked;
+      const viaWindow = win.share?.linked;
+      const details = [
+        linked
+          ? 'Tab shared · ' +
+            (t.email || '') +
+            ' · ' +
+            (t.viewer ? 'Viewer connected' : 'No viewer')
+          : 'Share this tab',
+        viaWindow &&
+          'Window shared · ' +
+            win.share.email +
+            (key === win.share.selected ? ' · Viewing this tab' : ''),
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const colors = '--tab-accent:' + p.accent + ';--tab-bg:' + p.bg + ';--tab-fg:' + p.fg;
       return (
         '<div class="tab ' +
         (key === id ? 'current' : '') +
         '" data-tab="' +
         key +
+        '" style="' +
+        esc(colors) +
         '" title="' +
         esc(title(t) + ' · ' + p.name + ' — Drag to move, double-click to rename') +
         '">' +
-        '<b style="color:' +
-        esc(p.accent) +
-        '">' +
-        icon(t.linked ? 'link' : t.tmux ? 'tmux' : 'terminal') +
-        '</b><span>' +
+        (t.tmux ? icon('tmux') : '') +
+        '<span>' +
         esc(title(t)) +
-        '</span><button title="Close tab">' +
+        '</span>' +
+        '<button class="tab-profile" title="' +
+        esc('Change tab profile · ' + p.name) +
+        '" aria-label="' +
+        esc('Change profile for ' + title(t)) +
+        '">' +
+        dot(p) +
+        icon('down') +
+        '</button>' +
+        '<button class="tab-link' +
+        (linked ? ' live' : '') +
+        (t.viewer ? ' viewing' : '') +
+        '" title="' +
+        esc(details) +
+        '" aria-label="' +
+        esc(title(t) + ' · ' + details) +
+        '">' +
+        icon(linked ? 'linked' : 'link') +
+        '</button>' +
+        '<button class="tab-close" title="Close tab" aria-label="' +
+        esc('Close ' + title(t)) +
+        '">' +
         icon('close') +
         '</button></div>'
       );
@@ -268,8 +350,14 @@ function chromeBar() {
     for (const el of tabs.children) {
       const key = Number(el.dataset.tab);
       el.onclick = (e) => {
-        if (e.target.closest('button')) closeTab(key);
-        else if (key !== id) post('select', { id: key });
+        const button = e.target.closest('button');
+        if (button?.classList.contains('tab-close')) closeTab(key);
+        else if (button?.classList.contains('tab-profile'))
+          picker(key, button.getBoundingClientRect().x);
+        else if (button?.classList.contains('tab-link')) {
+          if (key === id) tabConnectionMenu(button.getBoundingClientRect().x);
+          else post('tabLink', { id: key });
+        } else if (key !== id) post('select', { id: key });
       };
       el.ondblclick = (e) => {
         if (!e.target.closest('button')) rename(false, key);
@@ -294,21 +382,24 @@ function chromeBar() {
     tabs.querySelector('.current')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
   $('space').textContent = win.name;
-  $('profile').innerHTML = dot(profile) + '<span>' + esc(profile.name) + '</span>' + icon('down');
+  const matching = win.tabs.every((k) => state.tabs[k].profile === tab.profile);
+  $('profile').innerHTML =
+    icon('window') + '<span>' + (matching ? esc(profile.name) : 'Mixed') + '</span>' + icon('down');
   remote?.rename();
   renderLink();
 }
 function renderLink() {
   const link = $('link');
-  link.classList.toggle('live', !!remote?.linked);
-  link.classList.toggle('viewing', !!remote?.active);
-  link.title = remote
-    ? [remote.status, remote.email, remote.label].filter(Boolean).join(' · ')
-    : 'Enable remotely';
+  const shared = win?.share;
+  link.classList.toggle('live', !!shared?.linked);
+  link.classList.toggle('viewing', !!shared?.active);
+  link.title = shared
+    ? ['Window', shared.status, shared.email, win.name].filter(Boolean).join(' · ')
+    : 'Share entire window';
   link.setAttribute('aria-label', link.title);
   link.innerHTML =
-    icon(remote?.linked ? 'linked' : 'link') +
-    (remote ? '<span class="cut">' + esc(remote.email || remote.status) + '</span>' : '');
+    icon(shared?.linked ? 'linked' : 'link') +
+    (shared ? '<span class="cut">' + esc(shared.email || shared.status) + '</span>' : '');
 }
 $('bar').onmousedown = (e) => {
   if (e.button === 0 && !e.target.closest('button'))
@@ -359,9 +450,9 @@ $('add').oncontextmenu = (e) => {
   e.preventDefault();
   $('options').click();
 };
-$('profile').onclick = () => picker();
+$('profile').onclick = () => picker(null);
 $('sessions').onclick = sessions;
-$('link').onclick = () => linkPanel();
+$('link').onclick = () => manageWindowLink();
 
 function closeTab(key) {
   const close = () => {
@@ -436,7 +527,7 @@ function action(a) {
       sessions();
       break;
     case 'link':
-      linkPanel();
+      tabConnectionMenu($('tabs').querySelector('.current .tab-link')?.getBoundingClientRect().x);
       break;
     case 'next':
     case 'prev':
@@ -479,6 +570,7 @@ function action(a) {
 document.addEventListener(
   'keydown',
   (e) => {
+    if (panel.querySelector('dialog[open]')) return;
     if (!panel.hidden && e.key === 'Escape') {
       e.preventDefault();
       hide();
@@ -581,6 +673,7 @@ function start() {
   term.onResize(() => {
     post('size', size());
     remote?.resize();
+    sendWindowFrame({ type: 'size', ...size() });
   });
   new ResizeObserver(fit).observe($('screen'));
   document.fonts.ready.then(fit);
@@ -592,11 +685,37 @@ function receive(m) {
       ({ id, fonts, platform } = m);
       document.body.className = platform;
       break;
+    case 'shareHost':
+      windowHost = createWindowHost(m);
+      return;
+    case 'shareFrame':
+      windowHost?.frame(m);
+      return;
+    case 'shareAction':
+      if (windowHost) {
+        if (m.action === 'stop' && !remote) {
+          windowHost.end();
+          post('shareEnd');
+        } else remote?.command(m.action);
+      }
+      return;
+    case 'shareEnd':
+      windowHost?.end();
+      return;
     case 'layout':
+      if (windowHost) return windowHost.layout(m);
+      const previous = win;
       state = m;
       tab = m.tabs[id];
       if (!tab) return;
       win = m.windows.find((w) => w.tabs.includes(id));
+      if (
+        openPanel === 'windowLink' &&
+        (previous?.id !== win.id || !win.share || (!previous?.share?.linked && win.share.linked))
+      )
+        hide();
+      if (win.share?.linked && previous?.share?.host !== win.share.host)
+        toast('This tab is shared with ' + win.share.email + ' through this window.');
       config = m.settings || defaults();
       profile = getProfile(tab.profile);
       chromeBar();
@@ -608,6 +727,7 @@ function receive(m) {
         lastTheme = JSON.stringify(profile);
         applyTheme();
       }
+      updateWindowFeed();
       if (win.active === id) {
         fit();
         if (m.focus === id && panel.hidden) term.focus();
@@ -615,16 +735,24 @@ function receive(m) {
       break;
     case 'data': {
       const bytes = Uint8Array.from(atob(m.data), (c) => c.charCodeAt(0));
-      term.write(bytes, () => post('ack'));
+      const feed = windowFeed;
+      term.write(bytes, () => {
+        post('ack');
+        if (feed && feed === windowFeed) sendWindowFrame({ type: 'data', data: m.data });
+      });
       remote?.output(m.data);
       break;
     }
     case 'exit':
       ended = true;
       remote?.suspend();
+      const endingFeed = windowFeed;
       term.write(
         '\r\n\x1b[2m[' + (m.error || 'Session ended') + ' · Press Enter to close]\x1b[0m\r\n',
       );
+      term.write('', () => {
+        if (endingFeed && endingFeed === windowFeed) sendWindowFrame({ type: 'ended' });
+      });
       term.onKey(({ domEvent: e }) => {
         if (e.key === 'Enter') post('close');
       });
@@ -658,6 +786,9 @@ function receive(m) {
       if (panel.hidden) input(Uint8Array.of(m.code));
       break;
     case 'drop':
+      $('drop').textContent = win.share
+        ? 'Move tab here and share it with ' + (win.share.email || 'this window')
+        : 'Move tab here';
       document.body.classList.toggle('dropping', m.show);
       break;
     case 'place': {

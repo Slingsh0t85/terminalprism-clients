@@ -115,7 +115,7 @@ function harness(persistent = true) {
     clearInterval() {},
   });
   const run = (s) => vm.runInContext(s, context);
-  for (const file of ['workspace-link.js', 'link.js'])
+  for (const file of ['workspace-link.js', 'window-link.js', 'link.js'])
     run(fs.readFileSync(path.join(__dirname, '..', 'Resources', file), 'utf8'));
   const wait = async (check) => {
     for (let i = 0; i < 200 && !check(); i++) await new Promise((r) => setTimeout(r, 2));
@@ -612,4 +612,105 @@ test('browser handoff releases a stalled channel and preserves view-only code pr
   assert.equal(frames.at(-1).control, false);
   host.onMessage({ type: 'input', text: 'not allowed' });
   assert.deepEqual(input, []);
+});
+
+test('a window authorizes once, gates membership on the code and routes only the selected stream', async () => {
+  const { context, auth, wait, posts, frames, sessions, secrets } = harness(false);
+  auth.windowShare = true;
+  Object.assign(context, { id: 30, state: null, getProfile: () => ({ accent: '#ffff00' }) });
+  const host = context.createWindowHost({
+    window: 15,
+    site: 'https://app.terminalprism.com/',
+    control: true,
+    pinVerifier: await context.derivePinVerifier('ABC123'),
+  });
+  const win = { id: 15, share: { host: 30 }, name: 'Ops', active: 1, tabs: [1, 2] };
+  const layout = {
+    windows: [win],
+    tabs: { 1: { name: 'First' }, 2: { name: 'Second' } },
+    settings: {},
+  };
+  host.layout(layout);
+  await wait(() => sessions.length === 1);
+  const invite = new URLSearchParams(
+    new URL(posts.find((m) => m.op === 'browser').url).hash.slice(1),
+  );
+  assert.equal(invite.get('windowShare'), '1');
+  assert.equal(secrets.size, 0);
+  const session = sessions[0];
+  session.onReady();
+  session.onVerified();
+  host.layout(layout);
+  assert.deepEqual(
+    frames.map((f) => f.type),
+    ['pin'],
+  );
+  await session.onMessage({ type: 'pin', pin: 'ABC123' });
+  assert.equal(frames.at(-1).type, 'tabs');
+  assert.equal(posts.at(-1).selected, 1);
+  session.onMessage({ type: 'select', tab: 2 });
+  const stream = posts.at(-1).stream;
+  assert.equal(posts.at(-1).selected, 2);
+  assert.equal(win.active, 1);
+  host.frame({ tab: 1, stream: stream - 1, frame: { type: 'screen' } });
+  session.onMessage({ type: 'input', tab: 2, stream, text: 'too soon' });
+  assert.equal(frames.at(-1).type, 'tabs');
+  host.frame({ tab: 2, stream, frame: { type: 'screen', screen: 'Second' } });
+  assert.equal(frames.at(-1).screen, 'Second');
+  session.onMessage({ type: 'input', tab: 2, stream, text: 'accepted' });
+  session.onMessage({ type: 'input', tab: 2, stream: stream - 1, text: 'late' });
+  win.tabs = [3, 2];
+  win.active = 3;
+  layout.tabs[3] = { name: 'New' };
+  layout.tabs[2].name = 'Renamed';
+  host.layout(layout);
+  assert.deepEqual(
+    Array.from(frames.at(-1).tabs, (t) => t.name),
+    ['New', 'Renamed'],
+  );
+  win.tabs = [3];
+  host.layout(layout);
+  assert.equal(posts.at(-1).selected, 3);
+  session.onMessage({ type: 'input', tab: 2, stream, text: 'moved' });
+  assert.deepEqual(
+    posts.filter((p) => p.op === 'shareInput').map((p) => p.text),
+    ['accepted'],
+  );
+  assert.equal(sessions.length, 1);
+  host.end();
+  assert.equal(posts.at(-1).op, 'shareEnd');
+});
+
+test('a tab approval cannot activate a window, and view-only window selection grants no keyboard input', async () => {
+  for (const whole of [false, true]) {
+    const { context, auth, wait, posts, frames, sessions } = harness(false);
+    auth.windowShare = whole;
+    Object.assign(context, { id: 20, state: null, getProfile: () => ({ accent: '#000000' }) });
+    const host = context.createWindowHost({
+      window: 15,
+      site: 'https://app.terminalprism.com/',
+      control: false,
+    });
+    host.layout({
+      windows: [{ id: 15, share: { host: 20 }, active: 1, tabs: [1, 2] }],
+      tabs: { 1: { name: 'A' }, 2: { name: 'B' } },
+      settings: {},
+    });
+    if (!whole) {
+      await wait(() => posts.some((p) => p.op === 'shareEnd'));
+      assert.equal(sessions.length, 0);
+      continue;
+    }
+    await wait(() => sessions.length === 1);
+    const session = sessions[0];
+    session.onReady();
+    session.onVerified();
+    session.onMessage({ type: 'select', tab: 2 });
+    const stream = posts.at(-1).stream;
+    host.frame({ tab: 2, stream, frame: { type: 'screen', screen: 'B' } });
+    assert.equal(frames.at(-1).control, false);
+    session.onMessage({ type: 'input', tab: 2, stream, text: 'ignored' });
+    assert(!posts.some((m) => m.op === 'shareInput'));
+    host.end();
+  }
 });

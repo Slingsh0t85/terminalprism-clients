@@ -90,6 +90,7 @@ final class PairingHandler: NSObject, WKScriptMessageHandlerWithReply {
 
 final class ShellView: WKWebView {
   var tab = 0
+  var isShareHost = false
   var loaded = false
   var pending: [Message] = []
   func send(_ m: Message) {
@@ -260,6 +261,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
   }
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
     guard let shell = webView as? ShellView else { return }
+    if shell.isShareHost {
+      post(["op":"shareEnd", "id":shell.tab, "reason":"Window sharing stopped. Enable it again to reconnect."])
+      return
+    }
     post(["op": "linked", "id": shell.tab, "value": false])
     let alert = NSAlert()
     alert.messageText = "The terminal renderer stopped."
@@ -296,7 +301,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     guard m["event"] as? String == "layout", let list = m["windows"] as? [Message],
       let tabs = m["tabs"] as? [String: Message]
     else {
-      if let id = m["id"] as? Int { views[id]?.send(m) }
+      if let id = m["id"] as? Int {
+        if m["event"] as? String == "shareHost" {
+          let host = makeView(id, frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+          host.isShareHost = true
+        }
+        views[id]?.send(m)
+      }
       return
     }
     let focus = m["focus"] as? Int
@@ -341,8 +352,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       w.close()
       windows.removeValue(forKey: k)
     }
+    let hosts = Set(list.compactMap { ($0["share"] as? Message)?["host"] as? Int })
     for (k, v) in views {
-      if tabs[String(k)] == nil {
+      if tabs[String(k)] == nil && !hosts.contains(k) {
+        if v.isShareHost {
+          v.send(["event":"shareEnd"])
+          // Allow the closing renderer to finish its asynchronous revoke request.
+          DispatchQueue.main.asyncAfter(deadline: .now() + 3) { _ = v.isLoading }
+        }
         v.configuration.userContentController.removeScriptMessageHandler(forName: "prism")
         v.removeFromSuperview()
         views.removeValue(forKey: k)
@@ -372,6 +389,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       let m = message.body as? Message, let op = m["op"] as? String
     else { return }
     let w = v.window as? TerminalWindow
+    if op.hasPrefix("share") && (m["id"] as? Int != v.tab ||
+       v.isShareHost != ["shareState", "shareInput", "shareEnd"].contains(op)) { return }
     switch op {
     case "loaded":
       v.loaded = true

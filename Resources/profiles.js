@@ -8,7 +8,8 @@ const dark =
 const light =
   '30374a b12d49 05734c 976000 325acd 9234b3 08758a c9cedb 667089 c82e50 008355 9b6200 2d55ca a03ec1 087281 e4e9f2';
 function defaults() {
-  const font = platform === 'mac' ? 'Menlo' : platform === 'windows' ? 'Consolas' : 'DejaVu Sans Mono';
+  const font =
+    platform === 'mac' ? 'Menlo' : platform === 'windows' ? 'Consolas' : 'DejaVu Sans Mono';
   function preset(id, name, bg, fg, accent, colors = dark) {
     return {
       id,
@@ -20,6 +21,9 @@ function defaults() {
       font,
       size: 14,
       line: 1.21,
+      spacing: 0,
+      weight: 400,
+      smoothing: 'auto',
       shape: 'block',
       blink: true,
       colors: colors.split(' ').map((c) => '#' + c),
@@ -51,6 +55,9 @@ function terminalOptions() {
     fontFamily: JSON.stringify(p.font) + ', Menlo, Consolas, monospace',
     fontSize: Math.max(8, Math.min(60, p.size + zoom)),
     lineHeight: p.line,
+    letterSpacing: p.spacing ?? 0,
+    fontWeight: p.weight ?? 400,
+    fontWeightBold: Math.max(700, p.weight ?? 400),
     cursorStyle: p.shape,
     cursorBlink: p.blink,
   };
@@ -60,12 +67,147 @@ function applyTheme() {
   for (const k of ['bg', 'fg', 'accent']) style.setProperty('--' + k, profile[k]);
   style.colorScheme = parseInt(profile.bg.slice(3, 5), 16) > 140 ? 'light' : 'dark';
   const appearance = terminalOptions();
+  $('screen').style.webkitFontSmoothing = profile.smoothing || 'auto';
   term.options = appearance;
   remote?.appearance(appearance);
+  sendWindowFrame({ type: 'appearance', appearance: remoteAppearance(appearance) });
   requestAnimationFrame(fit);
+}
+const typeFields = {
+  font: 'Font family',
+  size: 'Size',
+  weight: 'Weight',
+  line: 'Line height',
+  spacing: 'Letter spacing',
+  smoothing: 'Smoothing',
+};
+function typeStyle(p) {
+  return {
+    fontFamily: JSON.stringify(p.font) + ', Menlo, Consolas, monospace',
+    fontSize: p.size + 'px',
+    lineHeight: p.line,
+    letterSpacing: p.spacing + 'px',
+    fontWeight: p.weight,
+    webkitFontSmoothing: p.smoothing,
+  };
+}
+// Keep the editor mounted so Cancel and Escape preserve all unsaved edits.
+function typeDialog(heading, body) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'card type-dialog';
+  dialog.setAttribute('aria-label', heading);
+  dialog.innerHTML =
+    '<div class="row"><h2 class="grow">' +
+    esc(heading) +
+    '</h2><button aria-label="Close">' +
+    icon('close') +
+    '</button></div>' +
+    body;
+  panel.append(dialog);
+  dialog.querySelector('button').onclick = () => dialog.close();
+  dialog.onclose = () => dialog.remove();
+  dialog.showModal();
+  return dialog;
+}
+function browseFonts(p, choose) {
+  const dialog = typeDialog(
+    'Choose a font',
+    '<input type="search" id="filterFonts" placeholder="Search installed fonts" aria-label="Search installed fonts" autocomplete="off"><div id="fontList"></div>',
+  );
+  const filter = $('filterFonts'),
+    list = $('fontList');
+  function refresh() {
+    list.replaceChildren();
+    const query = filter.value.trim().toLowerCase();
+    for (const family of fonts) {
+      if (!family.toLowerCase().includes(query)) continue;
+      const button = document.createElement('button');
+      button.className = 'font-choice';
+      button.setAttribute('aria-pressed', String(p.font === family));
+      button.innerHTML =
+        '<span class="cut">' +
+        esc(family) +
+        '</span><span class="cut">AaBb 0O 1Il | {} =&gt; ~/src $</span>';
+      Object.assign(
+        button.lastElementChild.style,
+        typeStyle({ ...p, font: family, size: Math.min(22, p.size) }),
+      );
+      button.onclick = () => {
+        choose(family);
+        dialog.close();
+      };
+      list.append(button);
+    }
+    if (!list.children.length) list.textContent = 'No matching fonts';
+    list.scrollTop = 0;
+  }
+  filter.oninput = refresh;
+  dialog.onkeydown = (e) => {
+    if (e.key === 'Enter' && e.target === filter) {
+      e.preventDefault();
+      list.querySelector('button')?.click();
+    }
+    if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return;
+    e.preventDefault();
+    const next =
+      e.key === 'ArrowDown'
+        ? e.target === filter
+          ? list.querySelector('button')
+          : e.target.nextElementSibling
+        : e.target === filter
+          ? null
+          : e.target.previousElementSibling || filter;
+    next?.focus();
+  };
+  refresh();
+  filter.focus();
+  list.querySelector('[aria-pressed="true"]')?.scrollIntoView({ block: 'center' });
+}
+function copyTypography(profiles, source, keys) {
+  for (const p of profiles)
+    for (const key of keys) if (Object.hasOwn(typeFields, key)) p[key] = source[key];
+}
+function confirmTypography(profiles, p, changed) {
+  const dialog = typeDialog(
+    'Apply to all ' + profiles.length + ' profiles?',
+    '<p>Copy the selected settings from <strong>' +
+      esc(p.name) +
+      '</strong> to every profile. Colors and cursors will stay as they are.</p>' +
+      Object.entries(typeFields)
+        .map(
+          ([key, label]) =>
+            '<label class="row"><input type="checkbox" value="' +
+            key +
+            '" ' +
+            (!changed.size || changed.has(key) ? 'checked' : '') +
+            '>' +
+            label +
+            '<span class="grow"></span><span class="cut">' +
+            esc(String(p[key])) +
+            '</span></label>',
+        )
+        .join('') +
+      '<p>Save changes in Profiles to update open terminals.</p><footer><button id="typeCancel">Cancel</button><button class="primary" id="typeApply">Apply to all</button></footer>',
+  );
+  $('typeCancel').onclick = () => dialog.close();
+  const keys = () => Array.from(dialog.querySelectorAll('input:checked'), (input) => input.value);
+  dialog.onchange = () => {
+    $('typeApply').disabled = !keys().length;
+  };
+  $('typeApply').onclick = () => {
+    copyTypography(profiles, p, keys());
+    dialog.close();
+    toast('Typography copied to all profiles. Save changes to finish.');
+  };
 }
 function editor(key) {
   const draft = structuredClone(config);
+  const changed = new Map();
+  for (const p of draft.profiles) {
+    p.spacing ??= 0;
+    p.weight ??= 400;
+    p.smoothing ??= 'auto';
+  }
   let selected = key;
   function render() {
     const p = draft.profiles.find((p) => p.id === selected) || draft.profiles[0];
@@ -87,7 +229,9 @@ function editor(key) {
               '<span class="cut">' +
               esc(x.name) +
               '</span>' +
-              (draft.default === x.id ? '<kbd title="Default profile">' + icon('star') + '</kbd>' : '') +
+              (draft.default === x.id
+                ? '<kbd title="Default profile">' + icon('star') + '</kbd>'
+                : '') +
               '</button>',
           )
           .join('') +
@@ -119,17 +263,41 @@ function editor(key) {
           )
           .join('') +
         '</div>' +
-        '<div class="row"><label class="grow">Font family<input id="font" list="fonts" value="' +
+        '<div class="row"><label class="grow">Font family<input id="font" value="' +
         esc(p.font) +
-        '" autocomplete="off"><datalist id="fonts">' +
-        fonts.map((f) => '<option value="' + esc(f) + '"></option>').join('') +
-        '</datalist></label>' +
-        '<label style="width:65px">Size<input type="number" min="8" max="48" id="size" value="' +
-        p.size +
-        '"></label>' +
-        '<label style="width:82px">Line height<input type="number" min="1" max="2" step=".05" id="line" value="' +
-        p.line +
-        '"></label></div>' +
+        '" autocomplete="off"></label>' +
+        '<button class="secondary" id="browseFonts">Browse fonts ' +
+        icon('down') +
+        '</button></div>' +
+        '<div class="type-grid">' +
+        [
+          ['size', 'Size (px)', 8, 48, 1],
+          ['line', 'Line height', 1, 2, 0.01],
+          ['spacing', 'Spacing (px)', -1, 8, 1],
+        ]
+          .map(
+            ([field, label, min, max, step]) =>
+              '<label>' +
+              label +
+              '<input type="number" min="' +
+              min +
+              '" max="' +
+              max +
+              '" step="' +
+              step +
+              '" id="' +
+              field +
+              '" value="' +
+              p[field] +
+              '"></label>',
+          )
+          .join('') +
+        '</div>' +
+        '<div class="row"><label class="grow">Weight<select id="weight"><option value="300">Light</option><option value="400">Regular</option><option value="500">Medium</option><option value="600">Semibold</option><option value="700">Bold</option></select></label>' +
+        '<label class="grow">Font smoothing<select id="smoothing"><option value="auto">System default</option><option value="antialiased">Grayscale</option><option value="none">Off</option></select></label></div>' +
+        '<div class="row type-actions"><span class="hint grow">Smoothing depends on your system and display.</span><button id="allFonts" class="secondary" ' +
+        (draft.profiles.length < 2 ? 'disabled' : '') +
+        '>Apply to all profiles…</button></div>' +
         '<div class="row"><label class="grow">Cursor shape<select id="shape"><option value="block">Block</option><option value="bar">Bar</option><option value="underline">Underline</option></select></label><label style="padding-top:18px"><input type="checkbox" id="blink" ' +
         (p.blink ? 'checked' : '') +
         '> Blink cursor</label></div>' +
@@ -159,9 +327,7 @@ function editor(key) {
       Object.assign(el.style, {
         background: p.bg,
         color: p.fg,
-        fontFamily: JSON.stringify(p.font) + ', monospace',
-        fontSize: p.size + 'px',
-        lineHeight: p.line,
+        ...typeStyle(p),
       });
       el.innerHTML =
         '<b style="color:' +
@@ -177,6 +343,17 @@ function editor(key) {
         '</span>';
     }
     $('shape').value = p.shape;
+    $('smoothing').value = p.smoothing;
+    $('weight').value = p.weight;
+    if (!changed.has(p.id)) changed.set(p.id, new Set());
+    const edits = changed.get(p.id);
+    $('browseFonts').onclick = () =>
+      browseFonts(p, (family) => {
+        $('font').value = p.font = family;
+        edits.add('font');
+        preview();
+      });
+    $('allFonts').onclick = () => confirmTypography(draft.profiles, p, edits);
     preview();
     const items = [...panel.querySelectorAll('aside .item:not(#create)')];
     items.forEach(
@@ -208,16 +385,29 @@ function editor(key) {
           preview();
         }),
     );
-    for (const k of ['font', 'size', 'line', 'shape', 'blink'])
+    for (const k of [...Object.keys(typeFields), 'shape', 'blink'])
       $(k).oninput = (e) => {
         const el = e.target;
+        if (Object.hasOwn(typeFields, k)) edits.add(k);
         p[k] =
-          el.type === 'number'
-            ? Math.max(+el.min, Math.min(+el.max, +el.value))
-            : k === 'blink'
-              ? el.checked
-              : el.value;
+          k === 'weight'
+            ? Number(el.value)
+            : el.type === 'number'
+              ? Math.max(
+                  +el.min,
+                  Math.min(
+                    +el.max,
+                    k === 'line' ? Math.round(+el.value * 100) / 100 : Math.round(+el.value),
+                  ),
+                )
+              : k === 'blink'
+                ? el.checked
+                : el.value;
         preview();
+      };
+    for (const k of ['size', 'line', 'spacing'])
+      $(k).onblur = () => {
+        $(k).value = p[k];
       };
     $('create').onclick = () => {
       selected = crypto.randomUUID();

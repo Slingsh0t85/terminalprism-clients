@@ -76,6 +76,9 @@ class Bridge(QObject):
         view = self.parent()
         msg = json.loads(payload)
         op = msg["op"]
+        if op.startswith("share") and (msg.get("id") != view.key or
+                view.is_host != (op in ("shareState", "shareInput", "shareEnd"))):
+            return
         if op == "loaded":
             view.loaded = True
             for item in view.pending:
@@ -100,6 +103,8 @@ class Bridge(QObject):
 class Session(QWebEngineView):
     def __init__(self, key, parent):
         super().__init__(parent)
+        self.key = key
+        self.is_host = False
         self.pending = []
         self.loaded = False
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
@@ -184,6 +189,13 @@ class Prism(QApplication):
             msg = json.loads(bytes(self.core.readLine()))
             if msg["event"] == "layout":
                 self.layout_windows(msg)
+            elif msg["event"] == "shareHost":
+                key = msg["id"]
+                host = self.views[key] = Session(key, None)
+                host.is_host = True
+                host.page().renderProcessTerminated.connect(
+                    lambda *_, k=key: self.send(dict(op="shareEnd", id=k, reason="Window sharing stopped.")))
+                host.send(msg)
             elif msg["id"] in self.views:
                 self.views[msg["id"]].send(msg)
 
@@ -257,9 +269,15 @@ class Prism(QApplication):
             focus[0].raise_()
             focus[0].activateWindow()
             focus[1].setFocus()
+        hosts = {w["share"]["host"] for w in data["windows"] if w.get("share")}
         for key in list(self.views):
-            if str(key) not in data["tabs"]:
-                self.views.pop(key).deleteLater()
+            if str(key) not in data["tabs"] and key not in hosts:
+                old = self.views.pop(key)
+                if old.is_host:
+                    old.send(dict(event="shareEnd"))
+                    QTimer.singleShot(3000, old.deleteLater)
+                else:
+                    old.deleteLater()
             else:
                 self.views[key].send(data)
         for key in set(self.windows) - {w["id"] for w in data["windows"]}:

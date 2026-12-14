@@ -27,31 +27,43 @@ async function checkLinkCode(code, verifier) {
 }
 function remoteAppearance(options = terminalOptions()) {
   const accent = typeof profile !== 'undefined' && profile?.accent;
-  return accent ? { ...options, accent } : options;
+  return accent ? { ...options, accent, smoothing: profile.smoothing || 'auto' } : options;
 }
 
-function linkPanel() {
-  if (remote) return remote.panel();
+function linkPanel(whole = false) {
+  if (whole && win.share) return manageWindowLink();
+  if (!whole && remote) return remote.panel();
+  const parent = win.id;
   if (pairingInProgress) return;
   if (typeof restoringLink !== 'undefined' && restoringLink)
     return toast('Checking saved remote access…');
-  if (ended) return toast('This session has ended.');
+  if (!whole && ended) return toast('This session has ended.');
   if (!crypto.subtle) return toast('Encryption is unavailable in this web view.');
   show(
-    '<h2>Remote access</h2><p>Approve this terminal in your browser. Any browser signed in to that account can connect while Prism is running. Access lasts one hour by default.</p>' +
-      '<label>Permissions<select id="mode"><option value="read">View only</option><option value="control">View and control this shell</option></select></label><br>' +
+    (whole
+      ? '<h2>Share entire window</h2><p>All tabs in <strong>' +
+        esc(win.name || 'this window') +
+        '</strong> will be shared, including any you open or drag in later. Dragging a tab out removes its window access.</p>'
+      : '<h2>Share this tab</h2>' +
+        (win.share
+          ? '<p>This tab also belongs to a shared window. Its separate link follows it if moved.</p>'
+          : '')) +
+      '<p>Any browser signed in to the approving account can connect. Access lasts one hour by default.</p>' +
+      '<label>Permissions<select id="mode"><option value="read">View only</option><option value="control">View and control</option></select></label><br>' +
       '<label><input type="checkbox" id="requireCode"> Require an access code on every connection</label>' +
       '<div id="linkCodeFields" hidden><p>Choose 6–12 letters or digits. Uppercase and lowercase matter. Enter the same code each time you connect from a browser or phone.</p>' +
       '<div class="code-fields"><label>Access code<input id="linkCode" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false"></label>' +
       '<label>Confirm code<input id="confirmCode" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false"></label></div></div>' +
-      (workspaceKey
-        ? '<label><input type="checkbox" id="rememberTab"> Reconnect this saved tab for 30 days</label><p>Each launch shares the new shell with the same permission. Revoke access here or in your browser.</p>'
-        : tab.workspace
-          ? '<p>Reconnect is unavailable. Check your system keychain or relaunch the saved workspace.</p>'
-          : '') +
+      (whole
+        ? ''
+        : workspaceKey
+          ? '<label><input type="checkbox" id="rememberTab"> Reconnect this saved tab for 30 days</label><p>Each launch shares the new shell with the same permission. Revoke access here or in your browser.</p>'
+          : tab.workspace
+            ? '<p>Reconnect is unavailable. Check your system keychain or relaunch the saved workspace.</p>'
+            : '') +
       '<details><summary>Web app address</summary><label>Trusted HTTPS site<input id="site"></label><p>Only use a site you trust. Its code can read your session.</p></details>' +
       '<footer><button data-cancel>Cancel</button><button class="primary" id="make">Enable remotely</button></footer>',
-    'link',
+    whole ? 'windowSetup' : 'link',
   );
   $('site').value = config.site || 'https://app.terminalprism.com/';
   $('requireCode').onchange = () => {
@@ -62,12 +74,12 @@ function linkPanel() {
   };
   const make = $('make');
   make.onclick = async () => {
-    if (make.disabled || pairingInProgress || remote) return;
+    if (make.disabled || pairingInProgress || (whole ? win.share : remote)) return;
     try {
       const site = PrismChannel.endpoint($('site').value, true);
       if (site.protocol !== 'https:') throw Error();
       const control = $('mode').value === 'control';
-      const key = $('rememberTab')?.checked ? workspaceKey : '';
+      const key = !whole && $('rememberTab')?.checked ? workspaceKey : '';
       if (key && site.origin !== 'https://app.terminalprism.com') {
         return toast('Remembered links require app.terminalprism.com.');
       }
@@ -80,7 +92,14 @@ function linkPanel() {
       }
       make.disabled = true;
       if (config.site !== site.href) post('save', { settings: { ...config, site: site.href } });
-      await beginLink(site, control, key, null, make, code);
+      if (whole) {
+        const pinVerifier = code ? await derivePinVerifier(code) : null;
+        if (win.id !== parent || win.share || openPanel !== 'windowSetup' || $('make') !== make)
+          return;
+        hide();
+        post('shareStart', { window: parent, site: site.href, control, pinVerifier });
+        toast('Approve window sharing in your browser.');
+      } else await beginLink(site, control, key, null, make, code);
     } catch {
       toast('Could not start pairing. Check the HTTPS web app address.');
       make.disabled = false;
@@ -101,7 +120,7 @@ async function beginLink(site, control, key = '', saved = null, source = null, c
     pairingInProgress = false;
   }
 }
-async function startLink(site, control, key, saved, source, pinVerifier) {
+async function startLink(site, control, key, saved, source, pinVerifier, scope = null) {
   const persistent = !!key;
   const room = saved?.room || PrismChannel.roomId(),
     secret = saved?.secret || PrismChannel.random(32),
@@ -110,16 +129,19 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
     new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(proof))),
   );
   const currentLabel = () =>
-    Array.from([win.name, title(tab)].filter(Boolean).join(' · '))
-      .slice(0, 200)
-      .join('');
-  if (ended || remote || (persistent && workspaceKey !== key)) return;
+    scope
+      ? scope.label()
+      : Array.from([win.name, title(tab)].filter(Boolean).join(' · '))
+          .slice(0, 200)
+          .join('');
+  if (scope?.closed || ended || remote || (persistent && workspaceKey !== key)) return;
   if (source && (openPanel !== 'link' || $('make') !== source)) return;
   let label = currentLabel();
   const deadline = Date.now() + 5 * 60000;
   const accept = new URL(site);
   accept.hash = new URLSearchParams({
     enable: challenge,
+    ...(scope ? { windowShare: '1' } : {}),
     ...(persistent ? { persistent: '1' } : {}),
     deadline: String(deadline),
     room,
@@ -188,6 +210,10 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
         );
     }
     remote = null;
+    if (scope) {
+      post('shareEnd', { reason });
+      return;
+    }
     post('linked', { value: false });
     renderLink();
     if (openPanel === 'link') hide();
@@ -286,8 +312,15 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
       if (approved(session)) readyTimer = setTimeout(() => announce(session), 2500);
     }
   }
+  function notify() {
+    if (scope) {
+      scope.state({ linked, active, email, status: problem || remote.status, expires: until });
+    } else if (linked) post('linked', { value: true, active, email });
+  }
   function update(next) {
     stage = next;
+    notify();
+    if (scope) return;
     renderLink();
     refreshPanel();
   }
@@ -308,6 +341,13 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
     function sendScreen() {
       clearTimeout(pinTimer);
       pinDeadline = 0;
+      if (scope) {
+        if (!approved(session)) return;
+        active = true;
+        update('live');
+        scope.connect(send, notify);
+        return;
+      }
       term.write('', () => {
         if (!approved(session)) return;
         const screen = serial.serialize({ scrollback: 0 });
@@ -388,6 +428,10 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
       },
       onMessage(m) {
         if (m?.type === 'pin') return verifyCode(m.pin);
+        if (scope) {
+          if (active && approved(session) && m) scope.message(m, control);
+          return;
+        }
         if (
           active &&
           control &&
@@ -428,6 +472,8 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
       }
       if (!auth.protocol || !auth.relay || !(auth.expires > Date.now()))
         throw Error('Invalid response');
+      if (Boolean(scope) !== Boolean(auth.windowShare))
+        return stop('Window approval could not be confirmed. Update Prism and pair again.');
       if (persistent !== Boolean(auth.persistent))
         return stop('The web app did not confirm the requested link duration. Pair again.');
       if (
@@ -463,8 +509,7 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
         linked = true;
         email = auth.email || '';
         if (stage === 'pending' && openPanel === 'link') hide();
-        post('linked', { value: true });
-        toast(email ? 'Linked to ' + email : 'Terminal linked');
+        if (!scope) toast(email ? 'Linked to ' + email : 'Terminal linked');
         update('connecting');
         syncLabel();
       }
@@ -509,7 +554,9 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
       '<h2 id="linkHeading" aria-live="polite"></h2><p><strong id="linkName"></strong> · ' +
         (control ? 'View and control' : 'View only') +
         (pinVerifier ? ' · Access code required' : '') +
-        '</p><p id="linkAccount" hidden></p><p id="linkProblem" role="alert" hidden></p>' +
+        '</p>' +
+        (win.share ? '<p>Window access remains active if you end this tab link.</p>' : '') +
+        '<p id="linkAccount" hidden></p><p id="linkProblem" role="alert" hidden></p>' +
         (waiting
           ? '<p>Sign in and choose Accept terminal in your browser. Checking automatically for <strong id="countdown">' +
             remaining() +
@@ -569,14 +616,20 @@ async function startLink(site, control, key, saved, source, pinVerifier) {
       if (stage === 'pin') return 'Waiting for viewer access code';
       return linked ? (active ? 'Device connected' : 'Linked') : 'Waiting for approval';
     },
+    command(action) {
+      if (action === 'browser') openBrowser();
+      if (action === 'disconnect') disconnectViewer();
+      if (action === 'stop') stop('Window sharing ended');
+    },
     panel: display,
     output: (data) => send({ type: 'data', data }),
     resize: () => send({ type: 'size', ...size() }),
     appearance: (options) => send({ type: 'appearance', appearance: remoteAppearance(options) }),
   };
-  renderLink();
+  if (scope) notify();
+  else renderLink();
   if (!saved) {
-    display();
+    if (!scope) display();
     openBrowser();
   }
   void check();

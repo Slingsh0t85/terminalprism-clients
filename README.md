@@ -14,7 +14,8 @@ Install tmux separately if needed. A regular tab opens the login shell and suppo
 | Open an independent window with the same context | Shift-click + or ⌘N |
 | Open at home with the default profile | ⇧⌘N |
 | Start tmux | ⇧⌘T |
-| Change this tab's profile | Click the profile or ⌘P |
+| Change this tab's profile | Click the colored circle on the tab or ⌘P |
+| Change every tab in a window | Use the profile menu in the upper right |
 | Create or edit shared profiles | ⌘, |
 | Find a session by window, tab or profile | ⇧⌘P |
 | Name a tab | Double-click its title or ⌘I |
@@ -27,9 +28,10 @@ Install tmux separately if needed. A regular tab opens the login shell and suppo
 | Find text | ⌘F |
 | Saved Workspaces | ⇧⌘B |
 | Launch a saved workspace by list position | ⇧⌘1 through ⇧⌘9 |
-| Enable remote access | Link button or ⇧⌘L |
+| Share a tab | Chain on the tab or ⇧⌘L |
+| Share the entire window | Chain in the upper right |
 
-The window name takes precedence over the active tab title. Live names last until the shell closes. Workspace names, window and tab settings, profiles and the web app address persist across launches. Profiles include installed font families, size, line height, background, text, accent, cursor and ANSI palette. Use a monospaced font for predictable spacing. Saving a profile updates its open tabs. On macOS preferences live in `~/Library/Application Support/Prism/profiles.json`.
+The window name takes precedence over the active tab title. Live names last until the shell closes. Workspace names, window and tab settings, profiles and the web app address persist across launches. Inactive tabs keep a muted version of their own profile color. The active tab has an accent underline. Use a monospaced font for predictable spacing. Saving a profile updates its open tabs. On macOS preferences live in `~/Library/Application Support/Prism/profiles.json`.
 
 ### Snap a detached tab
 
@@ -47,7 +49,7 @@ For two remote tmux sessions on one server, choose **SSH pair**. Enter an SSH co
 
 **New workspace** can mix ordinary shells, local tmux, SSH, and explicit startup commands. Each tab can specify a local folder. A command runs at every launch and is stored as plain text in your preferences. Keep passwords and tokens out of it. **Save current layout** captures local folders, window positions, names, tab groups, active tabs, profiles, and launch instructions from saved tabs. It cannot infer commands typed into interactive shells, restore previous output, or preserve running processes. For that, use named tmux sessions on a host that remains running.
 
-**Open at startup** selects one workspace to open with the app. Hold Shift on launch or set `PRISM_SKIP_STARTUP=1` to bypass it. Launching from the menu adds windows alongside existing terminals. **+** opens an ordinary shell in the same local folder and profile. It never repeats a command or inherits a remote pairing.
+**Open at startup** selects one workspace to open with the app. Hold Shift on launch or set `PRISM_SKIP_STARTUP=1` to bypass it. Launching from the menu adds windows alongside existing terminals. **+** opens an ordinary shell in the same local folder and profile. It never repeats a command or inherits an individual tab pairing. Tabs opened in a shared window are included in window access.
 
 ## Linux and Windows
 
@@ -58,12 +60,22 @@ These ports need native testing. Use current stable Rust and a Python version su
 
 Use the menus next to + for window actions. Ctrl+Shift+T and Ctrl+Shift+N open a tab and a window. Ctrl+Shift+P finds sessions. Ctrl+Shift+C and Ctrl+Shift+V copy and paste on Qt.
 
+## Typography
+
+Open **Edit profiles** and select **Browse fonts**. Search installed families or scroll through samples. Use the arrow keys and Enter to select a font, or type a family name directly. The preview follows the size, weight, line height, letter spacing and smoothing settings. **Off** requests unsmoothed text. The renderer, operating system and display can override smoothing, and available weights vary by font.
+
+**Apply to all profiles** opens a confirmation with the fields you edited selected. Check only the settings to copy, such as size. **Apply to all** updates the draft. **Save changes** commits it for open and future terminals. Cancel the editor to discard the draft. Colors, cursors and profile names are independent.
+
 ## Remote sessions
+
+Choose the tab chain for an independent link that follows a tab when it moves. The upper-right chain shares **every current and future tab in this window** for one hour, including tabs you drag in. The browser can switch tabs independently of desktop focus, even in view-only mode. Closing the original tab leaves sharing active while the window exists. Moving a tab out ends its window access. Any independent link stays active until separately revoked or expired.
+
+A green chain indicates an approved link at that scope. A green dot indicates a viewer is connected. Hover for the account and status. Use **Disconnect viewer** to keep the approval, or **End tab access** or **End window access** to revoke it.
 
 1. Choose the link icon and select view-only or keyboard control. Keyboard control grants shell access. For extra protection, enable **Require an access code on every connection**, then enter and confirm a 6–12 character code. Letters are case-sensitive. A numeric PIN also works.
 2. Choose **Enable remotely**. Sign in at https://app.terminalprism.com and accept once within five minutes. The desktop panel closes and the green link shows your account. Verify the email before continuing.
 3. Sign in with the same email from a browser or phone. **Sessions** lists the terminals, their status, the desktop's public IP and when access ends. Select **Resume** to open the running shell. Enter the same code each time you open a protected terminal. The emailed login code is separate. Standard access lasts one hour.
-4. **Sessions** or **Disconnect** leaves the local shell running. Only one viewer can attach at once. Use **Details → Disconnect current viewer** to switch devices. **End access** in the browser or **Disable remote access** on the desktop cancels the approval. To change a forgotten access code, end access and pair again.
+4. **Sessions** or **Disconnect** leaves the local shell running. Only one viewer can attach to each approval at once. Use **Details → Disconnect current viewer** to switch devices. **End access** in the browser or **Disable remote access** on the desktop cancels the approval. To change a forgotten access code, end access and pair again.
 
 Prism mirrors the current screen and subsequent changes, including window and tab names, profile colors, font settings and cursor. Install the same font on the viewing device for the closest match. A disconnected viewer can resume the current shell while the desktop is awake. Closing a local shell ends that process.
 

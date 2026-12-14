@@ -17,7 +17,7 @@ with tempfile.TemporaryDirectory() as home:
             if msg['event']=='data':
                 send('ack',msg['id'])
                 out[msg['id']]=out.get(msg['id'],'')+base64.b64decode(msg['data']).decode(errors='replace')
-            if msg['event']=='exit': raise AssertionError(msg)
+            if msg['event']=='exit' and msg['id'] not in closed: raise AssertionError(msg)
             if check(msg):return msg
         raise AssertionError(out)
     def layout():return wait(lambda m:m['event']=='layout')
@@ -26,6 +26,7 @@ with tempfile.TemporaryDirectory() as home:
         send('input',id,text=base64.b64encode((cmd+'\r').encode()).decode())
         wait(lambda m:marker in out[id])
     out={}
+    closed=set()
     try:
         first=layout()
         assert first['windows'][0]['tabs']==[1]
@@ -67,6 +68,50 @@ with tempfile.TemporaryDirectory() as home:
         send('new',0,window=True)
         result=layout()
         assert result['tabs'][str(result['focus'])]['profile']=='work'
+        other=result['focus']
+        wid=first['windows'][0]['id']
+        send('windowProfile',1,window=wid,text='paper')
+        profiles=layout()['tabs']
+        assert profiles['1']['profile']==profiles[str(child)]['profile']=='paper'
+        assert profiles[str(other)]['profile']=='work'
+        send('tabLink',child)
+        assert layout()['focus']==child
+        assert wait(lambda m:m['event']=='action')['action']=='link'
+        send('linked',child,value=True,active=True,email='tab@example.com')
+        assert layout()['tabs'][str(child)]['viewer']
+        send('shareStart',1,window=wid,control=True,pinVerifier='private')
+        host=wait(lambda m:m['event']=='shareHost')['id']
+        start=layout()
+        assert 'private' not in json.dumps(start)
+        assert start['windows'][0]['share']['protected']
+        send('shareState',host,linked=True,active=True,selected=child,stream=1,email='viewer@example.com')
+        assert layout()['windows'][0]['share']['selected']==child
+        send('shareInput',host,tab=child,stream=1,text='export FROM_WINDOW=permitted\r')
+        run(child,'echo "check-$FROM_WINDOW"','check-permitted')
+        send('shareFrame',1,window=wid,host=host,stream=1,frame={'type':'wrong'})
+        send('shareFrame',child,window=wid,host=host,stream=1,frame={'type':'screen'})
+        assert wait(lambda m:m['event']=='shareFrame')['frame']['type']=='screen'
+        send('new',child)
+        added=layout()
+        assert added['focus'] in added['windows'][0]['tabs']
+        closed.add(1)
+        send('close',1)
+        assert layout()['windows'][0]['share']['host']==host
+        send('place',child,target=0)
+        moved=layout()
+        assert child not in moved['windows'][0]['tabs']
+        assert moved['tabs'][str(child)]['linked']
+        send('shareInput',host,tab=child,stream=1,text='export FROM_WINDOW=invalid\r')
+        send('shareFrame',child,window=wid,host=host,stream=1,frame={'type':'moved'})
+        send('place',child,target=wid)
+        assert wait(lambda m:m['event'] in ('shareFrame','layout'))['windows'][0]['share']['selected']==0
+        send('shareState',host,linked=True,active=True,selected=child,stream=1)
+        assert layout()['windows'][0]['share']['selected']==0
+        send('shareInput',host,tab=child,stream=1,text='export FROM_WINDOW=stale\r')
+        send('shareEnd',host)
+        assert 'share' not in wait(lambda m:m['event'] in ('shareFrame','layout'))['windows'][0]
+        run(child,'echo "after-$FROM_WINDOW"','after-permitted')
+        print('PASS window profile scope, independent links, selected stream, moving and revoking access')
         again=subprocess.run([binary],input=b'',capture_output=True,env=env,check=True)
         assert json.loads(again.stdout)['tabs']['1']['profile']=='work'
         print('PASS names, preferences across launches, shell, resize, profile, directory, split, merge, default, process continuity')

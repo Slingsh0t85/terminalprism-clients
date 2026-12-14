@@ -1,4 +1,5 @@
 mod launch;
+mod share;
 mod workspace;
 use launch::Launch;
 #[cfg(unix)]
@@ -29,6 +30,8 @@ struct Window {
     id: Id,
     tabs: Vec<Id>,
     active: Id,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share: Option<share::Share>,
 }
 
 #[derive(Serialize)]
@@ -39,6 +42,8 @@ struct Tab {
     name: String,
     tmux: bool,
     linked: bool,
+    viewer: bool,
+    email: String,
     workspace: Value,
     #[serde(skip)]
     spec: Value,
@@ -187,6 +192,8 @@ impl App {
                 title,
                 tmux,
                 linked: false,
+                viewer: false,
+                email: String::new(),
                 workspace: Value::Null,
                 spec: json!({"kind":"shell"}),
                 launch: if tmux {
@@ -209,10 +216,15 @@ impl App {
         self.place(id, target.unwrap_or(0), None);
         id
     }
-    fn remove(&mut self, id: Id) {
+    fn remove(&mut self, id: Id, destination: Id) {
         for w in &mut self.windows {
             if let Some(i) = w.tabs.iter().position(|&v| v == id) {
                 w.tabs.remove(i);
+                if w.id != destination {
+                    if let Some(share) = &mut w.share {
+                        share.detach(id);
+                    }
+                }
                 if w.active == id && !w.tabs.is_empty() {
                     w.active = w.tabs[i.min(w.tabs.len() - 1)]
                 }
@@ -228,7 +240,7 @@ impl App {
         {
             return;
         }
-        self.remove(id);
+        self.remove(id, target);
         if let Some(w) = self.windows.iter_mut().find(|w| w.id == target) {
             w.tabs
                 .insert(index.unwrap_or(w.tabs.len()).min(w.tabs.len()), id);
@@ -241,12 +253,34 @@ impl App {
                 id: wid,
                 tabs: vec![id],
                 active: id,
+                share: None,
             });
         }
     }
     fn handle(&mut self, m: Value) {
         let id = m["id"].as_u64().unwrap_or(0);
         let op = m["op"].as_str().unwrap_or("");
+        if op.starts_with("share") {
+            self.share_message(op, id, &m);
+            return;
+        }
+        if op == "windowProfile" {
+            if let Some(w) = self
+                .windows
+                .iter()
+                .find(|w| w.tabs.contains(&id) && m["window"] == w.id)
+            {
+                if let Some(profile) = m["text"].as_str() {
+                    for key in &w.tabs {
+                        if let Some(t) = self.tabs.get_mut(key) {
+                            t.profile = profile.into();
+                        }
+                    }
+                    self.layout(0);
+                }
+            }
+            return;
+        }
         if op == "new" {
             let new = self.create(id, m["window"] == true, m["tmux"] == true);
             self.layout(new);
@@ -314,7 +348,7 @@ impl App {
             }
             "close" => {
                 self.tabs.remove(&id);
-                self.remove(id);
+                self.remove(id, 0);
             }
             "closeWindow" => {
                 if let Some(i) = self.windows.iter().position(|w| w.tabs.contains(&id)) {
@@ -323,7 +357,7 @@ impl App {
                     }
                 }
             }
-            "select" => {
+            "select" | "tabLink" => {
                 for w in &mut self.windows {
                     if w.tabs.contains(&id) {
                         w.active = id;
@@ -352,11 +386,23 @@ impl App {
                     w.name = text.trim().chars().take(80).collect();
                 }
             }
-            "linked" => t.linked = m["value"] == true,
+            "linked" => {
+                t.linked = m["value"] == true;
+                t.viewer = t.linked && m["active"] == true;
+                t.email = m["email"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(254)
+                    .collect();
+            }
             "profile" => t.profile = text.into(),
             _ => return,
         }
         self.layout(focus);
+        if op == "tabLink" {
+            emit(json!({"event":"action","id":id,"action":"link"}));
+        }
     }
 }
 
