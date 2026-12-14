@@ -131,7 +131,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
   var cascade = NSPoint.zero
   var drag: (source: TerminalWindow, tab: Int, start: NSPoint, origin: NSPoint)?
   var dragging = false
-  var drop: NSPoint?
+  struct WindowDrop {
+    let frame: NSRect
+    var neighbor: (id: Int, frame: NSRect)?
+  }
+  var drops = [Int: WindowDrop]()
+  var snapPanels = [NSPanel]()
   var highlighted: TerminalWindow?
   var preview: NSPanel?
   var quitting = false
@@ -191,7 +196,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     return true
   }
 
-  func makeWindow(_ id: Int) -> TerminalWindow {
+  func fitWindow(_ window: TerminalWindow, to frame: NSRect) {
+    // A small display may have less than two normal minimum widths or heights.
+    window.minSize = NSSize(width: min(480, frame.width), height: min(280, frame.height))
+    window.setFrame(frame, display: true)
+  }
+
+  func makeWindow(_ id: Int, active: Int) -> TerminalWindow {
     let w = TerminalWindow(
       contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
       styleMask: [.titled, .miniaturizable, .closable, .resizable, .fullSizeContentView],
@@ -207,9 +218,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     w.collectionBehavior.insert(.fullScreenPrimary)
     w.backgroundColor = NSColor(srgbRed: 0.075, green: 0.082, blue: 0.11, alpha: 1)
     w.appearance = NSAppearance(named: .darkAqua)
-    if let point = drop {
-      w.setFrameTopLeftPoint(point)
-      drop = nil
+    if let drop = drops.removeValue(forKey: active) {
+      if let neighbor = drop.neighbor, let anchor = windows[neighbor.id] {
+        fitWindow(anchor, to: neighbor.frame)
+      }
+      fitWindow(w, to: drop.frame)
     } else if cascade == .zero {
       w.center()
       cascade = NSPoint(x: w.frame.minX + 24, y: w.frame.maxY - 24)
@@ -294,7 +307,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       let id = item["id"] as! Int
       let active = item["active"] as! Int
       let isNew = windows[id] == nil
-      let w = windows[id] ?? makeWindow(id)
+      let w = windows[id] ?? makeWindow(id, active: active)
       if isNew, let placement, let bounds { placeWorkspace(placement, w, id, bounds) }
       let t = tabs[String(active)]!
       let name = item["name"] as! String
@@ -322,6 +335,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     if placement != nil, let focus, let target = windows.values.first(where: { $0.active == focus }) {
       target.makeKeyAndOrderFront(nil)
     }
+    drops = drops.filter { tabs[String($0.key)] != nil }
     for (k, w) in windows where !list.contains(where: { $0["id"] as? Int == k }) {
       w.delegate = nil
       w.close()
@@ -392,6 +406,57 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     }
   }
 
+  func showSnap(_ drop: WindowDrop?) {
+    guard let drop, let neighbor = drop.neighbor else {
+      for panel in snapPanels { panel.orderOut(nil) }
+      return
+    }
+    for (i, rect) in [neighbor.frame, drop.frame].enumerated() {
+      if snapPanels.count <= i {
+        let panel = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.level = .floating
+        panel.hasShadow = false
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        panel.contentView?.wantsLayer = true
+        let layer = panel.contentView?.layer
+        let color = NSColor.controlAccentColor
+        layer?.backgroundColor = color.withAlphaComponent(i == 0 ? 0.08 : 0.22).cgColor
+        layer?.borderColor = color.withAlphaComponent(0.9).cgColor
+        layer?.borderWidth = 2
+        layer?.cornerRadius = 10
+        snapPanels.append(panel)
+      }
+      let panel = snapPanels[i]
+      panel.setFrame(rect.insetBy(dx: 2, dy: 2), display: true)
+      if !panel.isVisible { panel.orderFrontRegardless() }
+    }
+  }
+
+  func snapDrop(at point: NSPoint, source: TerminalWindow, moving: Bool,
+                candidates: [TerminalWindow]) -> WindowDrop? {
+    guard !source.styleMask.contains(.fullScreen) else { return nil }
+    let cursor = CGPoint(x: point.x, y: -point.y)
+    for anchor in candidates {
+      if anchor === source && moving { continue }
+      guard !anchor.styleMask.contains(.fullScreen),
+        let screen = anchor.screen,
+        screen.frame.contains(point),
+        let edge = SnapEdge.near(cursor, anchor: anchor.frame.flippedScreenY,
+                                 moving: moving ? source.frame.flippedScreenY : nil)
+      else { continue }
+      let frames = edge.frames(anchor: anchor.frame.flippedScreenY, incoming: source.frame.size,
+                               bounds: screen.visibleFrame.flippedScreenY,
+                               minimum: NSSize(width: 480, height: 280))
+      return WindowDrop(frame: frames.incoming.flippedScreenY,
+                        neighbor: (anchor.number, frames.anchor.flippedScreenY))
+    }
+    return nil
+  }
+
   func trackDrag(_ event: NSEvent) {
     guard let d = drag else { return }
     let p = NSEvent.mouseLocation
@@ -404,6 +469,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
         dragging = false
         preview?.close()
         preview = nil
+        showSnap(nil)
         highlighted?.shell?.send(["event": "drop", "show": false])
         highlighted = nil
       }
@@ -438,11 +504,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       }
       preview?.setFrameOrigin(NSPoint(x: p.x + 9, y: p.y - 37))
     }
-    // Dragging empty chrome is an ordinary move. A session tab can merge anywhere on another window.
-    guard d.tab != 0 else { return }
-    let target = NSApp.orderedWindows.compactMap { $0 as? TerminalWindow }.first {
-      $0.isVisible && !$0.isMiniaturized && $0.frame.contains(p)
-        && ($0 !== w || (!moving && $0.frame.maxY - p.y < 48))
+    // A tab aimed at the centre still merges. A drop near an edge tiles instead.
+    guard d.tab != 0, w.tabs.contains(d.tab) else { return }
+    let visible = NSApp.orderedWindows.compactMap { $0 as? TerminalWindow }.filter {
+      $0.isVisible && !$0.isMiniaturized && $0.isOnActiveSpace && (!moving || $0 !== w)
+    }
+    let under = visible.first { $0.frame.contains(p) }
+    let inStrip = under.map { $0.frame.maxY - p.y < 48 } ?? false
+    let reorder = inStrip && (under?.frame.maxY ?? 0) - p.y > 9
+    let snap = reorder ? nil : snapDrop(at: p, source: w, moving: moving,
+                                        candidates: under.map { [$0] } ?? visible)
+    let target = snap == nil && (under !== w || inStrip) ? under : nil
+    if !end {
+      showSnap(snap)
+      if snap != nil { preview?.orderOut(nil) }
+      else if preview?.isVisible == false { preview?.orderFrontRegardless() }
     }
     if highlighted !== target {
       highlighted?.shell?.send(["event": "drop", "show": false])
@@ -450,13 +526,31 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       highlighted = target
     }
     if end {
-      if let target = target {
+      if let snap {
+        if moving {
+          if let neighbor = snap.neighbor, let anchor = windows[neighbor.id] {
+            fitWindow(anchor, to: neighbor.frame)
+          }
+          fitWindow(w, to: snap.frame)
+        } else {
+          drops[d.tab] = snap
+          post(["op": "place", "id": d.tab, "target": 0])
+        }
+      } else if let target = target {
         target.shell?.send([
           "event": "place", "tab": d.tab, "target": target.number, "x": p.x - target.frame.minX,
           "y": target.frame.maxY - p.y,
         ])
       } else if !moving && !w.frame.contains(p) {
-        drop = NSPoint(x: p.x - 120, y: p.y + 20)
+        var rect = w.frame
+        rect.origin = NSPoint(x: p.x - 120, y: p.y + 20 - rect.height)
+        if let bounds = NSScreen.screens.first(where: { $0.frame.contains(p) })?.visibleFrame {
+          rect.size.width = min(rect.width, bounds.width)
+          rect.size.height = min(rect.height, bounds.height)
+          rect.origin.x = max(bounds.minX, min(rect.minX, bounds.maxX - rect.width))
+          rect.origin.y = max(bounds.minY, min(rect.minY, bounds.maxY - rect.height))
+        }
+        drops[d.tab] = WindowDrop(frame: rect)
         post(["op": "place", "id": d.tab, "target": 0])
       }
     }

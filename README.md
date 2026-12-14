@@ -20,7 +20,8 @@ Install tmux separately if needed. A regular tab opens the login shell and suppo
 | Name a tab | Double-click its title or ⌘I |
 | Name a native window for Mission Control | ⇧⌘I |
 | Move a tab into its own window | Drag outside the window or ⇧⌘D |
-| Merge windows | Drag the session tab onto another Prism window |
+| Snap two windows | Drag a tab to a side, top or bottom edge and release when both outlines appear |
+| Merge windows | Drop a tab into the middle of another Prism window |
 | Reorder tabs | Drag the tab within the strip |
 | Move a window without merging | Drag empty title bar space |
 | Find text | ⌘F |
@@ -29,6 +30,12 @@ Install tmux separately if needed. A regular tab opens the login shell and suppo
 | Enable remote access | Link button or ⇧⌘L |
 
 The window name takes precedence over the active tab title. Live names last until the shell closes. Workspace names, window and tab settings, profiles and the web app address persist across launches. Profiles include installed font families, size, line height, background, text, accent, cursor and ANSI palette. Use a monospaced font for predictable spacing. Saving a profile updates its open tabs. On macOS preferences live in `~/Library/Application Support/Prism/profiles.json`.
+
+### Snap a detached tab
+
+Drag a tab toward the left, right, top or bottom edge of its window or another Prism window. The two outlines preview the final positions. Release to snap, or move farther away until the outlines disappear to detach freely. A detached tab inherits its window’s size and keeps its running terminal. You can also drag the tab of an already separate window alongside another one.
+
+Prism slides the pair into the usable area of the target display. If the pair is too wide, both widths shrink proportionally. Stacked windows follow the same rule for height. A pair that fits keeps its dimensions. The windows remain independently movable and resizable. Native macOS full-screen windows are excluded. Some Linux window managers restrict manual placement, especially under Wayland.
 
 The directory lookup uses the foreground process and checks the matching client on tmux's default socket. Remote SSH directories and custom tmux sockets cannot reliably be inferred. A shell startup script may also change directories.
 

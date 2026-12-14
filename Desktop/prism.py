@@ -7,8 +7,10 @@ from pathlib import Path
 
 if __package__:
     from .workspace_store import credential
+    from . import window_snap
 else:
     from workspace_store import credential
+    import window_snap
 
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QPoint, QTimer, QUrl, Qt, Signal, Slot
 from PySide6.QtGui import QCursor, QFontDatabase, QColor, QIcon, QDesktopServices
@@ -150,7 +152,9 @@ class Prism(QApplication):
         self.views = {}
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.track)
-        self.target = self.drop = None
+        self.target = None
+        self.drops = {}
+        self.previews = []
         self.core = QProcess(self)
         self.core.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedErrorChannel)
         self.core.readyReadStandardOutput.connect(self.read)
@@ -220,13 +224,13 @@ class Prism(QApplication):
         focus = None
         for info in data["windows"]:
             key, active = info["id"], info["active"]
+            drop = None
             if key not in self.windows:
                 self.windows[key] = Window(key)
                 if key in positions:
                     self.place_workspace(self.windows[key], positions[key], placement, bounds)
-                elif self.drop is not None:
-                    self.windows[key].move(self.drop)
-                    self.drop = None
+                elif active in self.drops:
+                    drop = self.drops.pop(active)
             window = self.windows[key]
             window.tabs = info["tabs"]
             tab = data["tabs"][str(active)]
@@ -245,6 +249,10 @@ class Prism(QApplication):
                     window.showNormal()
                 window.show()
                 focus = (window, self.views[active])
+            if drop:
+                # Measure native borders after show(), including the Windows title bar.
+                self.apply_drop(window, drop)
+        self.drops = {k: v for k, v in self.drops.items() if str(k) in data["tabs"]}
         if focus:
             focus[0].raise_()
             focus[0].activateWindow()
@@ -262,6 +270,68 @@ class Prism(QApplication):
         if not self.windows:
             self.quit()
 
+    def preview_snap(self, snap):
+        if not snap:
+            for preview in self.previews:
+                preview.hide()
+            return
+        for i, rect in enumerate(snap[1:]):
+            if len(self.previews) <= i:
+                flags = (Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint |
+                         Qt.WindowType.WindowTransparentForInput | Qt.WindowType.WindowDoesNotAcceptFocus |
+                         Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.NoDropShadowWindowHint)
+                preview = QWidget(None, flags)
+                preview.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+                preview.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+                preview.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+                preview.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+                opacity = 22 if i == 0 else 56
+                preview.setStyleSheet(f"background: rgba(112, 152, 255, {opacity});"
+                                      "border: 2px solid #7098ff; border-radius: 10px;")
+                self.previews.append(preview)
+            x, y, width, height = rect
+            self.previews[i].setGeometry(x + 2, y + 2, width - 4, height - 4)
+            self.previews[i].show()
+
+    def snap_at(self, point, under):
+        source = self.source
+        if source.isFullScreen():
+            return
+        moving = len(source.tabs) == 1
+        frame = source.frameGeometry()
+        translated = frame.translated(point - self.start).getRect() if moving else None
+        candidates = [under] if under else [source, *(w for w in self.windows.values() if w is not source)]
+        for anchor in candidates:
+            if ((anchor is source and moving) or not anchor.isVisible() or anchor.isMinimized()
+                    or anchor.isFullScreen() or not anchor.screen().geometry().contains(point)):
+                continue
+            rect = anchor.frameGeometry().getRect()
+            edge = window_snap.near((point.x(), point.y()), rect, translated)
+            if not edge:
+                continue
+            bounds = anchor.screen().availableGeometry().getRect()
+            minimum = (480 + rect[2] - anchor.width(), 280 + rect[3] - anchor.height())
+            pair = window_snap.frames(edge, rect, (frame.width(), frame.height()), bounds, minimum)
+            return (anchor.key, *pair)
+
+    @staticmethod
+    def fit_window(window, rect):
+        if window.isMaximized():
+            window.showNormal()
+        x, y, width, height = rect
+        outer = window.frameGeometry()
+        width -= outer.width() - window.width()
+        height -= outer.height() - window.height()
+        window.setMinimumSize(min(480, width), min(280, height))
+        window.resize(width, height)
+        window.move(x, y)
+
+    def apply_drop(self, window, drop):
+        key, neighbor, frame = drop
+        if key in self.windows:
+            self.fit_window(self.windows[key], neighbor)
+        self.fit_window(window, frame)
+
     def begin_drag(self, source, tab):
         if not tab:
             source.windowHandle().startSystemMove()
@@ -275,30 +345,53 @@ class Prism(QApplication):
         done = not self.mouseButtons() & Qt.MouseButton.LeftButton
         if done:
             self.timer.stop()
-        if (point - self.start).manhattanLength() < 6:
-            if self.target:
-                self.target.stack.currentWidget().send(dict(event="drop", show=False))
-                self.target = None
+        if self.source not in self.windows.values() or self.tab not in self.source.tabs:
+            self.timer.stop()
+            self.preview_snap(None)
+            self.clear_target()
             return
-        target = self.topLevelAt(point)
-        if not isinstance(target, Window) or (target is self.source and target.mapFromGlobal(point).y() > 42):
-            target = None
+        if (point - self.start).manhattanLength() < 6:
+            self.preview_snap(None)
+            self.clear_target()
+            return
+        under = self.topLevelAt(point)
+        if not isinstance(under, Window):
+            under = None
+        in_strip = under is not None and 0 <= under.mapFromGlobal(point).y() <= 42
+        snap = None if in_strip else self.snap_at(point, under)
+        target = under if not snap and (under is not self.source or in_strip) else None
+        self.preview_snap(None if done else snap)
         if target is not self.target or done:
-            if self.target:
-                self.target.stack.currentWidget().send(dict(event="drop", show=False))
-            self.target = target if not done else None
-            if self.target:
-                self.target.stack.currentWidget().send(dict(event="drop", show=True))
-        if done:
-            if target:
-                p = target.mapFromGlobal(point)
-                target.stack.currentWidget().send(dict(event="place", tab=self.tab, target=target.key, x=p.x(), y=p.y()))
-            elif not self.source.frameGeometry().contains(point):
-                if len(self.source.tabs) > 1:
-                    self.drop = point
-                    self.send(dict(op="place", id=self.tab, target=0))
-                else:
-                    self.source.move(point)
+            self.clear_target()
+            if target and not done:
+                self.target = target
+                target.stack.currentWidget().send(dict(event="drop", show=True))
+        if not done:
+            return
+        if target:
+            p = target.mapFromGlobal(point)
+            target.stack.currentWidget().send(dict(event="place", tab=self.tab, target=target.key, x=p.x(), y=p.y()))
+        elif snap or not self.source.frameGeometry().contains(point):
+            if len(self.source.tabs) > 1:
+                if not snap:
+                    bounds = (self.screenAt(point) or self.primaryScreen()).availableGeometry()
+                    frame = self.source.frameGeometry()
+                    width = min(frame.width(), bounds.width())
+                    height = min(frame.height(), bounds.height())
+                    x = max(bounds.x(), min(point.x() - 120, bounds.right() + 1 - width))
+                    y = max(bounds.y(), min(point.y() - 20, bounds.bottom() + 1 - height))
+                    snap = (None, None, (x, y, width, height))
+                self.drops[self.tab] = snap
+                self.send(dict(op="place", id=self.tab, target=0))
+            elif snap:
+                self.apply_drop(self.source, snap)
+            else:
+                self.source.move(self.source.pos() + (point - self.start))
+
+    def clear_target(self):
+        if self.target in self.windows.values():
+            self.target.stack.currentWidget().send(dict(event="drop", show=False))
+        self.target = None
 
 
 if __name__ == "__main__":

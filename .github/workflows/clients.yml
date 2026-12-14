@@ -19,7 +19,7 @@ jobs:
           python-version: '3.12'
       - run: cargo build --locked
       - run: cargo test --locked
-      - run: python -m unittest Tests.workspace_store
+      - run: python -m unittest Tests.workspace_store Tests.window_snap
       - run: node --test Tests/frontend.test.js Tests/editor.test.js Tests/workspace-link.test.js
       - if: runner.os != 'Windows'
         run: |
@@ -37,6 +37,8 @@ jobs:
           ./Scripts/build-mac.sh
           swiftc Sources/WorkspaceVault.swift Tests/VaultCheck.swift -o .build/vault-check
           .build/vault-check
+          swiftc Sources/WindowSnap.swift Tests/SnapCheck.swift -o .build/snap-check
+          .build/snap-check
       - if: runner.os != 'macOS'
         run: python -m pip install -r Desktop/requirements.txt
       - if: runner.os != 'macOS'
@@ -50,3 +52,8 @@ jobs:
           except ImportError as error:
               print(f"::error::Could not load the Qt desktop host. {error}")
               raise
+      - if: runner.os != 'macOS'
+        name: Check Qt snap previews and window placement
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: python -m unittest Tests.qt_snap

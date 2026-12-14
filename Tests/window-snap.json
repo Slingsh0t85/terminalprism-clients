@@ -1,0 +1,30 @@
+{
+  "layouts": [
+    {"name":"right with room","edge":"right","bounds":[0,25,1920,1000],"anchor":[120,70,700,500],"incoming":[700,500],"expected":[[120,70,700,500],[820,70,700,500]]},
+    {"name":"slide left before resizing","edge":"right","bounds":[0,25,1920,1000],"anchor":[1050,70,700,500],"incoming":[700,500],"expected":[[520,70,700,500],[1220,70,700,500]]},
+    {"name":"left on secondary display","edge":"left","bounds":[-1920,-450,1920,1080],"anchor":[-1800,-300,600,480],"incoming":[820,580],"expected":[[-1100,-300,600,480],[-1920,-300,820,580]]},
+    {"name":"width overflow","edge":"right","bounds":[0,24,1440,820],"anchor":[200,100,950,590],"incoming":[950,590],"expected":[[0,100,720,590],[720,100,720,590]]},
+    {"name":"odd width and left dock","edge":"left","bounds":[65,23,1355,830],"anchor":[200,110,950,590],"incoming":[950,590],"expected":[[743,110,677,590],[65,110,678,590]]},
+    {"name":"bottom fits after sliding up","edge":"bottom","bounds":[40,30,1400,880],"anchor":[150,420,900,360],"incoming":[900,360],"expected":[[150,190,900,360],[150,550,900,360]]},
+    {"name":"top fits exactly","edge":"top","bounds":[0,30,1600,900],"anchor":[70,90,950,450],"incoming":[950,450],"expected":[[70,480,950,450],[70,30,950,450]]},
+    {"name":"height overflow","edge":"top","bounds":[0,24,1440,821],"anchor":[240,106,910,600],"incoming":[910,600],"expected":[[240,435,910,410],[240,24,910,411]]},
+    {"name":"proportional split, different widths","edge":"bottom","bounds":[0,25,1440,900],"anchor":[520,175,900,700],"incoming":[980,500],"expected":[[460,25,900,525],[460,550,980,375]]},
+    {"name":"one already at minimum","edge":"right","bounds":[0,0,1200,800],"anchor":[0,0,480,590],"incoming":[1100,400],"expected":[[0,0,480,590],[480,0,720,400]]},
+    {"name":"narrow display","edge":"left","bounds":[0,0,840,1100],"anchor":[40,180,600,590],"incoming":[600,590],"expected":[[420,180,420,590],[0,180,420,590]]}
+  ],
+  "hits": [
+    {"point":[92,260],"edge":"left"},
+    {"point":[742,280],"edge":"right"},
+    {"point":[300,56],"edge":"top"},
+    {"point":[350,522],"edge":"bottom"},
+    {"point":[695,260],"edge":"right"},
+    {"point":[260,104],"edge":"top"},
+    {"point":[380,120]},
+    {"point":[460,365]},
+    {"point":[781,280]},
+    {"point":[30,600]},
+    {"point":[960,210],"moving":[712,190,500,400],"edge":"right"},
+    {"point":[350,20],"moving":[220,-303,500,400],"edge":"top"},
+    {"point":[960,520],"moving":[704,496,500,400]}
+  ]
+}

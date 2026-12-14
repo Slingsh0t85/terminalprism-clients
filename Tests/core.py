@@ -47,8 +47,16 @@ with tempfile.TemporaryDirectory() as home:
         assert w['windows'][0]['name']=='Deploy' and not w['tabs'][str(child)]['name']
         send('ready',child)
         run(child,'pwd',str(folder.resolve()))
+        run(child,'export DETACHED_TEST=running && echo ready','ready')
         send('place',child,target=0)
-        assert len(layout()['windows'])==2
+        split=layout()
+        assert len(split['windows'])==2 and split['focus']==child
+        assert split['windows'][1]['tabs']==[child] and split['windows'][1]['active']==child
+        send('size',child,rows=26,cols=70)
+        send('size',1,rows=26,cols=71)
+        run(child,'echo "$DETACHED_TEST" && stty size','26 70')
+        assert 'running' in out[child]
+        run(1,'stty size','26 71')
         send('place',child,target=first['windows'][0]['id'],index=0)
         assert layout()['windows'][0]['tabs']==[child,1]
         send('size',rows=41,cols=101)
