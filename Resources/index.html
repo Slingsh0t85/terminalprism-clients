@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' qrc:; style-src 'self' 'unsafe-inline'; connect-src https: wss: ws://127.0.0.1:* ws://localhost:*; img-src data:; font-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Prism</title>
+    <link rel="stylesheet" href="Vendor/xterm.css" />
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header id="bar">
+      <div id="tabs"></div>
+      <div class="pair">
+        <button id="add" title="New tab in this directory"></button
+        ><button id="options" title="New window or tmux tab"></button>
+      </div>
+      <div id="space" title="Double-click to name this window"></div>
+      <button id="profile" title="Change profile"></button>
+      <button id="link" title="Enable remotely"></button
+      ><button id="sessions" title="Switch session"></button>
+    </header>
+    <main id="screen"></main>
+    <div id="drop">Move tab here</div>
+    <div id="overlay" hidden></div>
+    <div id="toast" hidden></div>
+    <script src="Vendor/xterm.js"></script>
+    <script src="Vendor/addon-unicode11.js"></script>
+    <script src="Vendor/addon-search.js"></script>
+    <script src="Vendor/addon-serialize.js"></script>
+    <script src="channel.js"></script>
+    <script src="app.js"></script>
+    <script src="profiles.js"></script>
+    <script src="link.js"></script>
+  </body>
+</html>

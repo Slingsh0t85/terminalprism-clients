@@ -1,0 +1,12 @@
+.build/
+target/
+dist/
+node_modules/
+.DS_Store
+__pycache__/
+*.pyc
+.venv/
+
+/Cloud/
+.env*
+.dev.vars*

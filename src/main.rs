@@ -1,0 +1,390 @@
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix::Pty;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows::Pty;
+
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, BufRead, Read, Write},
+    path::PathBuf,
+    sync::mpsc::{self, Sender, SyncSender},
+    thread,
+};
+
+type Id = u64;
+#[derive(Serialize)]
+struct Window {
+    name: String,
+    id: Id,
+    tabs: Vec<Id>,
+    active: Id,
+}
+
+#[derive(Serialize)]
+struct Tab {
+    id: Id,
+    profile: String,
+    title: String,
+    name: String,
+    tmux: bool,
+    linked: bool,
+    #[serde(skip)]
+    cwd: PathBuf,
+    #[serde(skip)]
+    process: Option<Process>,
+}
+
+struct Process {
+    pty: Pty,
+    input: Sender<Vec<u8>>,
+    credit: SyncSender<()>,
+}
+
+fn emit(message: Value) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{message}");
+    let _ = out.flush();
+}
+
+impl Tab {
+    fn start(&mut self, cols: u16, rows: u16) -> io::Result<()> {
+        let (pty, mut reader, mut writer) = Pty::start(&self.cwd, self.tmux, cols, rows)?;
+        let id = self.id;
+        let (input, rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            for bytes in rx {
+                if writer.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+        });
+        // Bound in-flight output per terminal. A busy background job must not flood the UI.
+        let (credit, wait) = mpsc::sync_channel(16);
+        for _ in 0..16 {
+            credit.send(()).unwrap();
+        }
+        thread::spawn(move || {
+            let mut buf = [0; 16384];
+            while wait.recv().is_ok() {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => emit(json!({"event":"data","id":id,"data":B64.encode(&buf[..n])})),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            emit(json!({"event":"exit","id":id}));
+        });
+        self.process = Some(Process { pty, input, credit });
+        Ok(())
+    }
+    fn directory(&self) -> PathBuf {
+        self.process
+            .as_ref()
+            .and_then(|p| p.pty.cwd())
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.cwd.clone())
+    }
+}
+
+struct App {
+    windows: Vec<Window>,
+    tabs: BTreeMap<Id, Tab>,
+    next: Id,
+    settings: Value,
+    path: PathBuf,
+    home: PathBuf,
+}
+impl App {
+    fn init() -> Self {
+        let home = PathBuf::from(
+            env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                .unwrap_or_else(|| ".".into()),
+        );
+        let folder = if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/Prism")
+        } else if cfg!(windows) {
+            home.join("AppData/Roaming/Prism")
+        } else {
+            env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("prism")
+        };
+        let path = folder.join("profiles.json");
+        let settings = fs::read(&path)
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or(Value::Null);
+        Self {
+            windows: vec![],
+            tabs: BTreeMap::new(),
+            next: 1,
+            settings,
+            path,
+            home,
+        }
+    }
+    fn default_profile(&self) -> String {
+        self.settings["default"].as_str().unwrap_or("slate").into()
+    }
+    fn layout(&self, focus: Id) {
+        emit(
+            json!({"event":"layout","windows":self.windows,"tabs":self.tabs,"settings":self.settings,"focus":focus}),
+        );
+    }
+    fn create(&mut self, parent: Id, separate: bool, tmux: bool) -> Id {
+        let id = self.next;
+        self.next += 1;
+        let (profile, cwd) = self
+            .tabs
+            .get(&parent)
+            .map(|t| (t.profile.clone(), t.directory()))
+            .unwrap_or_else(|| (self.default_profile(), self.home.clone()));
+        let cwd = if cwd.is_dir() { cwd } else { self.home.clone() };
+        let title = if tmux {
+            "tmux".into()
+        } else if cwd == self.home {
+            if cfg!(windows) {
+                "PowerShell".into()
+            } else {
+                env::var("SHELL")
+                    .unwrap_or_default()
+                    .split('/')
+                    .next_back()
+                    .unwrap_or("shell")
+                    .to_string()
+            }
+        } else {
+            cwd.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        self.tabs.insert(
+            id,
+            Tab {
+                id,
+                profile,
+                cwd,
+                title,
+                tmux,
+                linked: false,
+                name: String::new(),
+                process: None,
+            },
+        );
+        let target = if separate {
+            None
+        } else {
+            self.windows
+                .iter()
+                .find(|w| w.tabs.contains(&parent))
+                .map(|w| w.id)
+        };
+        self.place(id, target.unwrap_or(0), None);
+        id
+    }
+    fn remove(&mut self, id: Id) {
+        for w in &mut self.windows {
+            if let Some(i) = w.tabs.iter().position(|&v| v == id) {
+                w.tabs.remove(i);
+                if w.active == id && !w.tabs.is_empty() {
+                    w.active = w.tabs[i.min(w.tabs.len() - 1)]
+                }
+            }
+        }
+        self.windows.retain(|w| !w.tabs.is_empty());
+    }
+    fn place(&mut self, id: Id, target: Id, index: Option<usize>) {
+        if self
+            .windows
+            .iter()
+            .any(|w| w.tabs == [id] && (target == w.id || target == 0))
+        {
+            return;
+        }
+        self.remove(id);
+        if let Some(w) = self.windows.iter_mut().find(|w| w.id == target) {
+            w.tabs
+                .insert(index.unwrap_or(w.tabs.len()).min(w.tabs.len()), id);
+            w.active = id;
+        } else {
+            let wid = self.next;
+            self.next += 1;
+            self.windows.push(Window {
+                name: String::new(),
+                id: wid,
+                tabs: vec![id],
+                active: id,
+            });
+        }
+    }
+    fn handle(&mut self, m: Value) {
+        let id = m["id"].as_u64().unwrap_or(0);
+        let op = m["op"].as_str().unwrap_or("");
+        if op == "new" {
+            let new = self.create(id, m["window"] == true, m["tmux"] == true);
+            self.layout(new);
+            return;
+        }
+        let Some(t) = self.tabs.get_mut(&id) else {
+            return;
+        };
+        let text = m["text"].as_str().unwrap_or("");
+        let cols = m["cols"].as_u64().unwrap_or(80).clamp(2, 1000) as u16;
+        let rows = m["rows"].as_u64().unwrap_or(24).clamp(1, 500) as u16;
+        let mut focus = 0;
+        match op {
+            "ready" => {
+                if t.process.is_none() {
+                    if let Err(err) = t.start(cols, rows) {
+                        emit(
+                            json!({"event":"exit","id":id,"error":format!("Unable to launch {}: {err}",if t.tmux{"tmux"}else{"shell"})}),
+                        )
+                    }
+                }
+                return;
+            }
+            "size" | "ack" | "input" => {
+                if let Some(p) = &t.process {
+                    match op {
+                        "size" => p.pty.resize(cols, rows),
+                        "ack" => {
+                            let _ = p.credit.try_send(());
+                        }
+                        _ => {
+                            if let Ok(data) = B64.decode(text) {
+                                let _ = p.input.send(data);
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            "cwd" => {
+                if cfg!(windows)
+                    && !text.starts_with("\\\\")
+                    && std::path::Path::new(text).is_absolute()
+                {
+                    t.cwd = text.into();
+                }
+                return;
+            }
+            "close" => {
+                self.tabs.remove(&id);
+                self.remove(id);
+            }
+            "closeWindow" => {
+                if let Some(i) = self.windows.iter().position(|w| w.tabs.contains(&id)) {
+                    for k in self.windows.remove(i).tabs {
+                        self.tabs.remove(&k);
+                    }
+                }
+            }
+            "select" => {
+                for w in &mut self.windows {
+                    if w.tabs.contains(&id) {
+                        w.active = id;
+                        focus = id;
+                    }
+                }
+            }
+            "place" => {
+                self.place(
+                    id,
+                    m["target"].as_u64().unwrap_or(0),
+                    m["index"].as_u64().map(|n| n as usize),
+                );
+                focus = id;
+            }
+            "title" => {
+                let v: String = text.chars().filter(|c| !c.is_control()).take(128).collect();
+                if t.title == v || v.is_empty() {
+                    return;
+                }
+                t.title = v;
+            }
+            "rename" => t.name = text.trim().chars().take(80).collect(),
+            "windowName" => {
+                if let Some(w) = self.windows.iter_mut().find(|w| w.tabs.contains(&id)) {
+                    w.name = text.trim().chars().take(80).collect();
+                }
+            }
+            "linked" => t.linked = m["value"] == true,
+            "profile" => t.profile = text.into(),
+            "save" => {
+                let data = &m["settings"];
+                let Some(profiles) = data["profiles"].as_array() else {
+                    return;
+                };
+                if !profiles.iter().any(|p| p["id"] == data["default"]) {
+                    return;
+                }
+                let tmp = self.path.with_extension("tmp");
+                let result = fs::create_dir_all(self.path.parent().unwrap())
+                    .and_then(|_| fs::write(&tmp, serde_json::to_vec_pretty(data).unwrap()))
+                    .and_then(|_| fs::rename(tmp, &self.path));
+                if let Err(err) = result {
+                    emit(
+                        json!({"event":"error","id":id,"text":format!("Could not save profiles: {err}")}),
+                    );
+                    return;
+                }
+                self.settings = data.clone();
+                for tab in self.tabs.values_mut() {
+                    if !profiles.iter().any(|p| p["id"] == tab.profile) {
+                        tab.profile = data["default"].as_str().unwrap().into();
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.layout(focus);
+    }
+}
+
+fn main() {
+    #[cfg(unix)]
+    {
+        if env::var_os("SHELL").is_none() {
+            let mut shell = if cfg!(target_os = "macos") {
+                "/bin/zsh".to_string()
+            } else {
+                "/bin/sh".to_string()
+            };
+            // Query the login shell before any worker threads are started.
+            unsafe {
+                let account = libc::getpwuid(libc::getuid());
+                if !account.is_null() && !(*account).pw_shell.is_null() {
+                    let value = std::ffi::CStr::from_ptr((*account).pw_shell).to_string_lossy();
+                    if value.starts_with('/') {
+                        shell = value.into_owned();
+                    }
+                }
+            }
+            env::set_var("SHELL", shell);
+        }
+        let old = env::var("PATH").unwrap_or_default();
+        env::set_var(
+            "PATH",
+            format!("{old}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"),
+        );
+    }
+    let mut app = App::init();
+    let id = app.create(0, true, false);
+    app.layout(id);
+    for line in io::stdin().lock().lines().map_while(Result::ok) {
+        if let Ok(m) = serde_json::from_str(&line) {
+            app.handle(m);
+        }
+    }
+}

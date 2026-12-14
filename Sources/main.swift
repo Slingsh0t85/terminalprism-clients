@@ -1,0 +1,415 @@
+import AppKit
+import WebKit
+
+typealias Message = [String: Any]
+let root = Bundle.main.resourceURL!
+func json(_ object: Any) -> String {
+  String(decoding: try! JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+}
+
+final class ShellView: WKWebView {
+  var tab = 0
+  var loaded = false
+  var pending: [Message] = []
+  func send(_ m: Message) {
+    if loaded { evaluateJavaScript("window.receive(\(json(m)))") } else { pending.append(m) }
+  }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class TerminalWindow: NSWindow {
+  var number = 0
+  var active = 0
+  var tabs: [Int] = []
+  var shell: ShellView? { contentView?.subviews.first as? ShellView }
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { true }
+  override func sendEvent(_ event: NSEvent) {
+    // WebKit sometimes reserves control combinations for Cocoa editing.
+    if event.type == .keyDown,
+      event.modifierFlags.intersection([.command, .option, .control]) == .control,
+      let value = event.charactersIgnoringModifiers?.lowercased().utf8.first,
+      (97...122).contains(value) || (91...95).contains(value) || value == 32
+    {
+      shell?.send(["event": "control", "code": Int(value & 31)])
+      return
+    }
+    super.sendEvent(event)
+  }
+}
+
+final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler,
+  WKNavigationDelegate
+{
+  let core = Process()
+  let input = Pipe()
+  let output = Pipe()
+  let writer = DispatchQueue(label: "app.prismterm.write")
+  var windows = [Int: TerminalWindow]()
+  var views = [Int: ShellView]()
+  var cascade = NSPoint.zero
+  var drag: (source: TerminalWindow, tab: Int, start: NSPoint, origin: NSPoint)?
+  var dragging = false
+  var drop: NSPoint?
+  var highlighted: TerminalWindow?
+  var preview: NSPanel?
+  var quitting = false
+  let fonts = NSFontManager.shared.availableFontFamilies.sorted()
+
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    NSWindow.allowsAutomaticWindowTabbing = false
+    menu()
+    core.executableURL = Bundle.main.executableURL!.deletingLastPathComponent()
+      .appendingPathComponent("prism-core")
+    core.standardInput = input
+    core.standardOutput = output
+    do { try core.run() } catch {
+      NSApp.presentError(error)
+      NSApp.terminate(nil)
+      return
+    }
+    DispatchQueue.global().async { [self] in
+      var buf = Data()
+      while true {
+        let chunk = output.fileHandleForReading.availableData
+        if chunk.isEmpty { break }
+        buf.append(chunk)
+        while let i = buf.firstIndex(of: 10) {
+          let data = buf[..<i]
+          if let obj = try? JSONSerialization.jsonObject(with: data) as? Message {
+            DispatchQueue.main.async { self.handle(obj) }
+          }
+          buf.removeSubrange(...i)
+        }
+      }
+      DispatchQueue.main.async { if !self.quitting { NSApp.terminate(nil) } }
+    }
+    NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp]) { [weak self] e in
+      self?.trackDrag(e)
+      return e
+    }
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  func post(_ m: Message) {
+    let data = Data((json(m) + "\n").utf8)
+    writer.async { [self] in try? input.fileHandleForWriting.write(contentsOf: data) }
+  }
+  func applicationWillTerminate(_ notification: Notification) {
+    quitting = true
+    try? input.fileHandleForWriting.close()
+  }
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool
+  {
+    if windows.isEmpty { post(["op": "new", "window": true]) }
+    return true
+  }
+
+  func makeWindow(_ id: Int) -> TerminalWindow {
+    let w = TerminalWindow(
+      contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
+      styleMask: [.titled, .miniaturizable, .closable, .resizable, .fullSizeContentView],
+      backing: .buffered, defer: false)
+    w.number = id
+    w.isReleasedWhenClosed = false
+    w.delegate = self
+    w.minSize = NSSize(width: 480, height: 280)
+    w.titlebarAppearsTransparent = true
+    w.titleVisibility = .hidden
+    w.titlebarSeparatorStyle = .none
+    w.isMovable = false
+    w.collectionBehavior.insert(.fullScreenPrimary)
+    w.backgroundColor = NSColor(srgbRed: 0.075, green: 0.082, blue: 0.11, alpha: 1)
+    w.appearance = NSAppearance(named: .darkAqua)
+    if let point = drop {
+      w.setFrameTopLeftPoint(point)
+      drop = nil
+    } else if cascade == .zero {
+      w.center()
+      cascade = NSPoint(x: w.frame.minX + 24, y: w.frame.maxY - 24)
+    } else {
+      cascade = w.cascadeTopLeft(from: cascade)
+    }
+    windows[id] = w
+    return w
+  }
+  func makeView(_ id: Int, frame: NSRect) -> ShellView {
+    let cfg = WKWebViewConfiguration()
+    cfg.websiteDataStore = .nonPersistent()
+    if #available(macOS 14.0, *) { cfg.preferences.inactiveSchedulingPolicy = .none }
+    cfg.userContentController.add(self, name: "prism")
+    let view = ShellView(frame: frame, configuration: cfg)
+    view.tab = id
+    view.navigationDelegate = self
+    view.setValue(false, forKey: "drawsBackground")
+    view.autoresizingMask = [.width, .height]
+    views[id] = view
+    view.send(["event": "init", "id": id, "platform": "mac", "fonts": fonts])
+    view.loadFileURL(root.appendingPathComponent("index.html"), allowingReadAccessTo: root)
+    return view
+  }
+  func webView(
+    _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+    decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+  ) {
+    let local =
+      action.request.url?.standardizedFileURL.path
+      == root.appendingPathComponent("index.html").standardizedFileURL.path
+    decisionHandler(local && action.navigationType == .other ? .allow : .cancel)
+  }
+  func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    guard let shell = webView as? ShellView else { return }
+    post(["op": "linked", "id": shell.tab, "value": false])
+    let alert = NSAlert()
+    alert.messageText = "The terminal renderer stopped."
+    alert.informativeText = "Close this tab to end its shell."
+    alert.runModal()
+    post(["op": "close", "id": shell.tab])
+  }
+  func handle(_ m: Message) {
+    guard m["event"] as? String == "layout", let list = m["windows"] as? [Message],
+      let tabs = m["tabs"] as? [String: Message]
+    else {
+      if let id = m["id"] as? Int { views[id]?.send(m) }
+      return
+    }
+    let focus = m["focus"] as? Int
+    for item in list {
+      let id = item["id"] as! Int
+      let active = item["active"] as! Int
+      let w = windows[id] ?? makeWindow(id)
+      let t = tabs[String(active)]!
+      let name = item["name"] as! String
+      let tab = t["name"] as! String
+      w.title = !name.isEmpty ? name : (!tab.isEmpty ? tab : (t["title"] as! String))
+      w.tabs = item["tabs"] as! [Int]
+      let container = w.contentView!
+      for k in w.tabs where views[k] == nil { _ = makeView(k, frame: container.bounds) }
+      let view = views[active]!
+      if w.shell !== view {
+        w.shell?.removeFromSuperview()
+        view.removeFromSuperview()
+        view.frame = container.bounds
+        container.addSubview(view)
+        w.makeFirstResponder(view)
+      }
+      w.active = active
+      if focus == active {
+        if w.isMiniaturized { w.deminiaturize(nil) }
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(view)
+      }
+    }
+    for (k, w) in windows where !list.contains(where: { $0["id"] as? Int == k }) {
+      w.delegate = nil
+      w.close()
+      windows.removeValue(forKey: k)
+    }
+    for (k, v) in views {
+      if tabs[String(k)] == nil {
+        v.configuration.userContentController.removeScriptMessageHandler(forName: "prism")
+        v.removeFromSuperview()
+        views.removeValue(forKey: k)
+      } else {
+        v.send(m)
+      }
+    }
+  }
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    if let w = sender as? TerminalWindow {
+      if w.shell?.loaded == true {
+        w.shell?.send(["event": "action", "action": "closeWindow"])
+      } else {
+        post(["op": "closeWindow", "id": w.active])
+      }
+    }
+    return false
+  }
+  func windowDidBecomeKey(_ notification: Notification) {
+    (notification.object as? TerminalWindow)?.shell?.send(["event": "focus"])
+  }
+
+  func userContentController(
+    _ controller: WKUserContentController, didReceive message: WKScriptMessage
+  ) {
+    guard message.frameInfo.isMainFrame, let v = message.webView as? ShellView,
+      let m = message.body as? Message, let op = m["op"] as? String
+    else { return }
+    let w = v.window as? TerminalWindow
+    switch op {
+    case "loaded":
+      v.loaded = true
+      v.pending.forEach { v.send($0) }
+      v.pending = []
+    case "browser":
+      if let raw = m["url"] as? String, let url = URL(string: raw),
+        url.scheme == "https", url.user == nil, url.password == nil,
+        url.fragment?.hasPrefix("enable=") == true
+      {
+        NSWorkspace.shared.open(url)
+      }
+    case "copy":
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(m["text"] as? String ?? "", forType: .string)
+    case "paste":
+      v.send(["event": "paste", "text": NSPasteboard.general.string(forType: .string) ?? ""])
+    case "drag":
+      if let w = w, NSEvent.pressedMouseButtons & 1 != 0 {
+        drag = (w, m["tab"] as? Int ?? 0, NSEvent.mouseLocation, w.frame.origin)
+      }
+    case "zoom": w?.zoom(nil)
+    case "debug": NSLog("Prism: %@", m["text"] as? String ?? "")
+    default: post(m)
+    }
+  }
+
+  func trackDrag(_ event: NSEvent) {
+    guard let d = drag else { return }
+    let p = NSEvent.mouseLocation
+    let dx = p.x - d.start.x
+    let dy = p.y - d.start.y
+    let end = event.type == .leftMouseUp
+    defer {
+      if end {
+        drag = nil
+        dragging = false
+        preview?.close()
+        preview = nil
+        highlighted?.shell?.send(["event": "drop", "show": false])
+        highlighted = nil
+      }
+    }
+    if !dragging && hypot(dx, dy) < 5 { return }
+    dragging = true
+    let w = d.source
+    let moving = w.tabs.count == 1 || d.tab == 0
+    if moving {
+      w.setFrameOrigin(NSPoint(x: d.origin.x + dx, y: d.origin.y + dy))
+    } else if !end {
+      if preview == nil {
+        let panel = NSPanel(
+          contentRect: NSRect(x: 0, y: 0, width: 138, height: 30),
+          styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isReleasedWhenClosed = false
+        panel.ignoresMouseEvents = true
+        panel.level = .floating
+        panel.backgroundColor = .clear
+        panel.isOpaque = false
+        let label = NSTextField(labelWithString: "↗   Move tab")
+        label.alignment = .center
+        label.textColor = .white
+        label.font = .systemFont(ofSize: 14, weight: .medium)
+        label.frame = NSRect(x: 0, y: 6, width: 138, height: 20)
+        panel.contentView?.wantsLayer = true
+        panel.contentView?.layer?.backgroundColor = NSColor.darkGray.cgColor
+        panel.contentView?.layer?.cornerRadius = 10
+        panel.contentView?.addSubview(label)
+        panel.orderFrontRegardless()
+        preview = panel
+      }
+      preview?.setFrameOrigin(NSPoint(x: p.x + 9, y: p.y - 37))
+    }
+    // Dragging empty chrome is an ordinary move. A session tab can merge anywhere on another window.
+    guard d.tab != 0 else { return }
+    let target = NSApp.orderedWindows.compactMap { $0 as? TerminalWindow }.first {
+      $0.isVisible && !$0.isMiniaturized && $0.frame.contains(p)
+        && ($0 !== w || (!moving && $0.frame.maxY - p.y < 48))
+    }
+    if highlighted !== target {
+      highlighted?.shell?.send(["event": "drop", "show": false])
+      target?.shell?.send(["event": "drop", "show": true])
+      highlighted = target
+    }
+    if end {
+      if let target = target {
+        target.shell?.send([
+          "event": "place", "tab": d.tab, "target": target.number, "x": p.x - target.frame.minX,
+          "y": target.frame.maxY - p.y,
+        ])
+      } else if !moving && !w.frame.contains(p) {
+        drop = NSPoint(x: p.x - 120, y: p.y + 20)
+        post(["op": "place", "id": d.tab, "target": 0])
+      }
+    }
+  }
+
+  @objc func action(_ item: NSMenuItem) {
+    guard let name = item.representedObject as? String else { return }
+    if let w = NSApp.keyWindow as? TerminalWindow {
+      w.shell?.send(["event": "action", "action": name])
+    } else if ["new", "fresh", "tab"].contains(name) {
+      post(["op": "new", "window": true])
+    }
+  }
+  func menu() {
+    let bar = NSMenu()
+    func group(_ title: String) -> NSMenu {
+      let m = NSMenu(title: title)
+      let i = NSMenuItem()
+      i.submenu = m
+      bar.addItem(i)
+      return m
+    }
+    func item(
+      _ m: NSMenu, _ title: String, _ op: String, _ key: String,
+      _ flags: NSEvent.ModifierFlags = .command
+    ) {
+      let i = m.addItem(withTitle: title, action: #selector(action(_:)), keyEquivalent: key)
+      i.keyEquivalentModifierMask = flags
+      i.target = self
+      i.representedObject = op
+    }
+    let shift: NSEvent.ModifierFlags = [.command, .shift]
+    let app = group("Prism")
+    app.addItem(
+      withTitle: "About Prism", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)),
+      keyEquivalent: "")
+    item(app, "Profiles…", "profiles", ",")
+    app.addItem(.separator())
+    app.addItem(
+      withTitle: "Hide Prism", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+    app.addItem(
+      withTitle: "Quit Prism", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    let file = group("Shell")
+    item(file, "New Tab", "tab", "t")
+    item(file, "New Window", "new", "n")
+    item(file, "New Default Window", "fresh", "n", shift)
+    item(file, "New tmux Tab", "tmux", "t", shift)
+    file.addItem(.separator())
+    item(file, "Rename Tab…", "rename", "i")
+    item(file, "Name Window…", "windowName", "i", shift)
+    item(file, "Move Tab to New Window", "split", "d", shift)
+    item(file, "Enable Remotely…", "link", "l", shift)
+    file.addItem(.separator())
+    item(file, "Close Tab", "close", "w")
+    item(file, "Close Window", "closeWindow", "w", shift)
+    let edit = group("Edit")
+    for (title, sel, key) in [
+      ("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
+      ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a"),
+    ] {
+      edit.addItem(withTitle: title, action: NSSelectorFromString(sel), keyEquivalent: key)
+    }
+    item(edit, "Find…", "find", "f")
+    item(edit, "Clear Scrollback", "clear", "k")
+    let view = group("View")
+    item(view, "Switch Session…", "sessions", "p", shift)
+    item(view, "Change Profile…", "picker", "p")
+    item(view, "Larger Text", "larger", "=")
+    item(view, "Smaller Text", "smaller", "-")
+    item(view, "Actual Size", "reset", "0")
+    item(view, "Next Tab", "next", "]", shift)
+    item(view, "Previous Tab", "prev", "[", shift)
+    let window = group("Window")
+    window.addItem(
+      withTitle: "Minimize", action: #selector(NSWindow.miniaturize(_:)), keyEquivalent: "m")
+    window.addItem(withTitle: "Zoom", action: #selector(NSWindow.zoom(_:)), keyEquivalent: "")
+    NSApp.windowsMenu = window
+    NSApp.mainMenu = bar
+  }
+}
+let application = NSApplication.shared
+let delegate = App()
+application.delegate = delegate
+application.setActivationPolicy(.regular)
+application.run()
