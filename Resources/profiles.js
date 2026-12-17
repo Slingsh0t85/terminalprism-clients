@@ -8,8 +8,7 @@ const dark =
 const light =
   '30374a b12d49 05734c 976000 325acd 9234b3 08758a c9cedb 667089 c82e50 008355 9b6200 2d55ca a03ec1 087281 e4e9f2';
 function defaults() {
-  const font =
-    platform === 'mac' ? 'Menlo' : platform === 'windows' ? 'Consolas' : 'DejaVu Sans Mono';
+  const font = fonts[0];
   function preset(id, name, bg, fg, accent, colors = dark) {
     return {
       id,
@@ -40,6 +39,9 @@ function defaults() {
     ],
   };
 }
+function profileFont(name) {
+  return fonts.includes(name) ? name : fonts[0];
+}
 function terminalOptions() {
   const p = profile;
   const theme = {
@@ -52,7 +54,7 @@ function terminalOptions() {
   ansi.forEach((k, i) => (theme[k] = p.colors[i]));
   return {
     theme,
-    fontFamily: JSON.stringify(p.font) + ', Menlo, Consolas, monospace',
+    fontFamily: PrismFont.family(profileFont(p.font)),
     fontSize: Math.max(8, Math.min(60, p.size + zoom)),
     lineHeight: p.line,
     letterSpacing: p.spacing ?? 0,
@@ -65,7 +67,8 @@ function terminalOptions() {
 function applyTheme() {
   const style = document.documentElement.style;
   for (const k of ['bg', 'fg', 'accent']) style.setProperty('--' + k, profile[k]);
-  style.colorScheme = parseInt(profile.bg.slice(3, 5), 16) > 140 ? 'light' : 'dark';
+  style.colorScheme = luminance(profile.bg) >= 0.179 ? 'light' : 'dark';
+  paintBackground($('backdrop'), profile);
   const appearance = terminalOptions();
   $('screen').style.webkitFontSmoothing = profile.smoothing || 'auto';
   term.options = appearance;
@@ -83,7 +86,7 @@ const typeFields = {
 };
 function typeStyle(p) {
   return {
-    fontFamily: JSON.stringify(p.font) + ', Menlo, Consolas, monospace',
+    fontFamily: PrismFont.family(profileFont(p.font)),
     fontSize: p.size + 'px',
     lineHeight: p.line,
     letterSpacing: p.spacing + 'px',
@@ -111,8 +114,8 @@ function typeDialog(heading, body) {
 }
 function browseFonts(p, choose) {
   const dialog = typeDialog(
-    'Choose a font',
-    '<input type="search" id="filterFonts" placeholder="Search installed fonts" aria-label="Search installed fonts" autocomplete="off"><div id="fontList"></div>',
+    'Choose a terminal font',
+    '<input type="search" id="filterFonts" placeholder="Search tested fonts" aria-label="Search tested fonts" autocomplete="off"><div id="fontList"></div>',
   );
   const filter = $('filterFonts'),
     list = $('fontList');
@@ -127,7 +130,7 @@ function browseFonts(p, choose) {
       button.innerHTML =
         '<span class="cut">' +
         esc(family) +
-        '</span><span class="cut">AaBb 0O 1Il | {} =&gt; ~/src $</span>';
+        '</span><span class="cut">0123456789  0O 1Il  {} $</span>';
       Object.assign(
         button.lastElementChild.style,
         typeStyle({ ...p, font: family, size: Math.min(22, p.size) }),
@@ -202,8 +205,11 @@ function confirmTypography(profiles, p, changed) {
 }
 function editor(key) {
   const draft = structuredClone(config);
+  const uploads = {};
   const changed = new Map();
   for (const p of draft.profiles) {
+    // Leave saved settings untouched until the user saves the draft.
+    p.font = profileFont(p.font);
     p.spacing ??= 0;
     p.weight ??= 400;
     p.smoothing ??= 'auto';
@@ -237,13 +243,23 @@ function editor(key) {
           .join('') +
         '<hr><button id="create" class="item">' +
         icon('plus') +
-        ' New profile</button></aside>' +
+        ' New profile</button><button id="clone" class="item">' +
+        icon('copy') +
+        ' Clone profile</button></aside>' +
         '<div class="fields"><div class="row"><label class="grow">Profile name<input maxlength="38" id="pname" value="' +
         esc(p.name) +
         '"></label><label style="padding-top:18px"><input id="default" type="checkbox" ' +
         (p.id === draft.default ? 'checked disabled' : '') +
         '> Default</label></div>' +
-        '<div class="preview" id="preview"></div>' +
+        '<div class="sample"><div id="sampleBackground" class="backdrop"></div><div class="preview" id="preview"></div></div>' +
+        '<div class="theme-controls"><div class="row"><strong class="grow">Colors</strong>' +
+        '<label><input type="checkbox" id="matchColors" ' + (p.matchColors === false ? '' : 'checked') +
+        '> Match colors to background</label></div>' +
+        '<div class="seeds">' +
+        Object.entries(themeSeeds).map(([name, bg]) =>
+          '<button type="button" title="' + name + '" aria-label="' + name + '" data-seed="' +
+          bg + '" style="--seed:' + bg + ';--ink:' + matchedColors(bg).accent + '"></button>'
+        ).join('') + '</div>' +
         '<div class="colors">' +
         [
           ['bg', 'Background'],
@@ -262,8 +278,26 @@ function editor(key) {
               '"></label>',
           )
           .join('') +
+        '</div></div>' +
+        '<div class="theme-controls"><div class="row"><strong class="grow">Wallpaper</strong>' +
+        '<button class="secondary" id="chooseImage">Choose image…</button>' +
+        '<button id="clearImage">Remove</button></div>' +
+        '<div id="imageControls" class="theme-controls">' +
+        '<div class="overlay-colors"><label for="overlayColor">Overlay color</label>' +
+        '<input type="color" id="overlayColor" title="Custom overlay color">' +
+        Object.entries(overlaySwatches).map(([name, color]) =>
+          '<button title="' + name + '" aria-label="' + name + ' overlay" data-overlay="' +
+          color + '" style="--swatch:' + color + '"></button>'
+        ).join('') + '</div>' +
+        '<label class="row">Overlay strength<input id="overlayStrength" class="grow" type="range" min="0" max="100" value="' +
+        (p.overlayStrength ?? 0) + '"><output id="overlayValue"></output></label>' +
+        '<label class="row" id="lightRow">Image brightness<input id="brightness" class="grow" type="range" min="0" max="150" value="' +
+        (p.brightness ?? 35) + '"><output id="lightValue"></output></label></div>' +
+        (platform === 'windows' ? '' :
+          '<label class="row">Background opacity<input id="opacity" class="grow" type="range" min="0" max="100" value="' +
+          (p.opacity ?? 100) + '"><output id="opacityValue"></output></label>') +
         '</div>' +
-        '<div class="row"><label class="grow">Font family<input id="font" value="' +
+        '<div class="row"><label class="grow">Font family<input id="font" readonly value="' +
         esc(p.font) +
         '" autocomplete="off"></label>' +
         '<button class="secondary" id="browseFonts">Browse fonts ' +
@@ -319,24 +353,33 @@ function editor(key) {
         '</div></details></div></div>' +
         '<footer><button class="danger" id="remove" ' +
         (draft.profiles.length === 1 ? 'disabled' : '') +
-        '>Delete</button><div class="grow"></div><button data-cancel>Cancel</button><button id="save" class="primary">Save changes</button></footer>',
+        '>Delete</button><div class="grow"></div><button data-cancel>Cancel</button>' +
+        '<button id="apply" class="secondary">Apply</button><button id="save" class="primary">Save changes</button></footer>',
       'editor',
     );
+    const swatches = panel.querySelectorAll('[data-overlay]');
     function preview() {
       const el = $('preview');
       Object.assign(el.style, {
-        background: p.bg,
         color: p.fg,
         ...typeStyle(p),
       });
+      paintBackground($('sampleBackground'), p, uploads);
+      $('imageControls').hidden = $('clearImage').hidden = !p.image;
+      $('overlayColor').value = overlayColor(p);
+      $('overlayValue').textContent = (p.overlayStrength ?? 0) + '%';
+      for (const b of swatches)
+        b.setAttribute('aria-pressed', String(p.overlayStrength > 0 && b.dataset.overlay === overlayColor(p)));
+      $('lightValue').textContent = (p.brightness ?? 35) + '%';
+      if ($('opacityValue')) $('opacityValue').textContent = (p.opacity ?? 100) + '%';
       el.innerHTML =
         '<b style="color:' +
         p.accent +
-        '">~/projects</b> <span style="color:' +
+        '">~/src</b> <span style="color:' +
         p.colors[4] +
-        '">git:(main)</span> $ git status -sb\n<span style="color:' +
+        '">git:(main)</span> $ git status\n<span style="color:' +
         p.colors[2] +
-        '">## main</span>\n$ <span style="color:' +
+        '">0123456789  0O 1Il  5S 8B</span>\n$ <span style="color:' +
         p.cursor +
         '">' +
         { block: '█', bar: '▏', underline: '_' }[p.shape] +
@@ -347,15 +390,14 @@ function editor(key) {
     $('weight').value = p.weight;
     if (!changed.has(p.id)) changed.set(p.id, new Set());
     const edits = changed.get(p.id);
-    $('browseFonts').onclick = () =>
+    $('font').onclick = $('browseFonts').onclick = () =>
       browseFonts(p, (family) => {
         $('font').value = p.font = family;
         edits.add('font');
         preview();
       });
     $('allFonts').onclick = () => confirmTypography(draft.profiles, p, edits);
-    preview();
-    const items = [...panel.querySelectorAll('aside .item:not(#create)')];
+    const items = [...panel.querySelectorAll('aside .item:not([id])')];
     items.forEach(
       (b, i) =>
         (b.onclick = () => {
@@ -371,21 +413,77 @@ function editor(key) {
       draft.default = p.id;
       render();
     };
-    panel.querySelectorAll('[data-color]').forEach(
-      (b) =>
-        (b.oninput = () => {
-          p[b.dataset.color] = b.value;
-          preview();
-        }),
-    );
-    panel.querySelectorAll('[data-ansi]').forEach(
-      (b) =>
-        (b.oninput = () => {
-          p.colors[+b.dataset.ansi] = b.value;
-          preview();
-        }),
-    );
-    for (const k of [...Object.keys(typeFields), 'shape', 'blink'])
+    const pickers = panel.querySelectorAll('[data-color]');
+    const palette = panel.querySelectorAll('[data-ansi]');
+    const seeds = panel.querySelectorAll('[data-seed]');
+    const selectedItem = items[draft.profiles.indexOf(p)];
+    function updateColors() {
+      for (const b of pickers) b.value = p[b.dataset.color];
+      for (const b of palette) b.value = p.colors[b.dataset.ansi];
+      for (const b of seeds) b.setAttribute('aria-pressed', String(b.dataset.seed === p.bg));
+      if (selectedItem) selectedItem.querySelector('.dot').style.color = p.accent;
+      preview();
+    }
+    function background(bg) {
+      p.bg = bg;
+      if (p.matchColors !== false) Object.assign(p, matchedColors(bg));
+      updateColors();
+    }
+    $('matchColors').onchange = (e) => {
+      p.matchColors = e.target.checked;
+      if (p.matchColors) background(p.bg);
+    };
+    for (const b of seeds) b.onclick = () => background(b.dataset.seed);
+    for (const b of pickers) b.oninput = () => {
+      if (b.dataset.color === 'bg') return background(b.value);
+      p[b.dataset.color] = b.value;
+      updateColors();
+    };
+    for (const b of palette) b.oninput = () => {
+      p.colors[+b.dataset.ansi] = b.value;
+      preview();
+    };
+    updateColors();
+    function chooseOverlay(color) {
+      p.overlayColor = color;
+      if (!p.overlayStrength) {
+        p.overlayStrength = 35;
+        $('overlayStrength').value = p.overlayStrength;
+      }
+      preview();
+    }
+    $('overlayColor').oninput = (e) => chooseOverlay(e.target.value);
+    for (const b of swatches) b.onclick = () => chooseOverlay(b.dataset.overlay);
+    for (const k of ['brightness', 'opacity', 'overlayStrength']) {
+      if ($(k)) $(k).oninput = (e) => {
+        if (k === 'overlayStrength') p.overlayColor ??= p.accent;
+        p[k] = Number(e.target.value);
+        preview();
+      };
+    }
+    const choose = $('chooseImage');
+    choose.onclick = () => {
+      $('save').disabled = $('apply').disabled = choose.disabled = true;
+      wallpaperPicked = (data) => {
+        if (choose !== $('chooseImage')) return;
+        $('save').disabled = $('apply').disabled = choose.disabled = false;
+        if (data === undefined) return;
+        if (!data) return toast('Could not read this image. Try a smaller JPEG or PNG.');
+        p.image = crypto.randomUUID();
+        if (platform !== 'windows' && p.opacity == null) {
+          p.opacity = 90;
+          $('opacity').value = p.opacity;
+        }
+        uploads[p.image] = data;
+        preview();
+      };
+      post('chooseWallpaper', { request: ++wallpaperRequest });
+    };
+    $('clearImage').onclick = () => {
+      delete p.image;
+      preview();
+    };
+    for (const k of [...Object.keys(typeFields).filter((key) => key !== 'font'), 'shape', 'blink'])
       $(k).oninput = (e) => {
         const el = e.target;
         if (Object.hasOwn(typeFields, k)) edits.add(k);
@@ -409,15 +507,23 @@ function editor(key) {
       $(k).onblur = () => {
         $(k).value = p[k];
       };
-    $('create').onclick = () => {
-      selected = crypto.randomUUID();
+    function addProfile(clone) {
       const next = structuredClone(p);
-      next.id = selected;
-      next.name = 'New profile';
+      next.id = selected = crypto.randomUUID();
+      const names = new Set(draft.profiles.map((item) => item.name.toLowerCase()));
+      const base = clone ? p.name || 'Profile' : 'New profile';
+      let n = 1;
+      do {
+        const suffix = (clone ? ' copy' : '') + (n === 1 ? '' : ' ' + n);
+        next.name = base.slice(0, 38 - suffix.length).trimEnd() + suffix;
+        n++;
+      } while (names.has(next.name.toLowerCase()));
       draft.profiles.push(next);
       render();
       $('pname').select();
-    };
+    }
+    $('create').onclick = () => addProfile(false);
+    $('clone').onclick = () => addProfile(true);
     $('remove').onclick = () =>
       ask(
         'Delete ' + p.name + '?',
@@ -431,18 +537,24 @@ function editor(key) {
         },
         true,
       );
-    $('save').onclick = () => {
+    function save(keepOpen) {
       const names = draft.profiles.map((x) => x.name.toLowerCase());
       if (
         new Set(names).size !== names.length ||
         names.includes('') ||
-        draft.profiles.some((x) => !x.font.trim())
+        draft.profiles.some((x) => !fonts.includes(x.font))
       )
-        return toast('Choose a font and a unique name for each profile.');
+        return toast('Choose a terminal font and a unique name for each profile.');
       // Profile editing may have overlapped a workspace change in another tab.
-      post('save', { settings: { ...config, default: draft.default, profiles: draft.profiles } });
-      hide();
-    };
+      const images = {};
+      const stored = new Set(config.profiles.map((p) => p.image));
+      for (const { image } of draft.profiles)
+        if (image && uploads[image] && !stored.has(image)) images[image] = uploads[image];
+      post('save', { settings: { ...config, default: draft.default, profiles: draft.profiles }, images, keepOpen });
+      if (!keepOpen) hide();
+    }
+    $('apply').onclick = () => save(true);
+    $('save').onclick = () => save(false);
   }
   render();
 }

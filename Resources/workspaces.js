@@ -12,7 +12,7 @@ const workspaceTab = (profileId = profile.id) => ({
   command: '',
   create: false,
 });
-const workspaceWindow = (tab = workspaceTab()) => ({ name: '', active: 0, tabs: [tab] });
+const workspaceWindow = (tab = workspaceTab()) => ({ id: crypto.randomUUID(), name: '', active: 0, tabs: [tab] });
 
 function workspaces() {
   const list = config.workspaces || [];
@@ -171,6 +171,8 @@ function editWorkspace(snapshot) {
     return toast('Save up to 16 windows and 32 tabs in a workspace.');
   }
   for (const w of draft.windows) {
+    // Older workspaces used tab IDs only. Pin the original first ID before reordering.
+    w.id = (draft.id && (w.id || w.tabs[0].id)) || crypto.randomUUID();
     if (!w.tabs[w.active]) w.active = 0;
     w.tabs = w.tabs.map((t) => ({
       ...workspaceTab(),

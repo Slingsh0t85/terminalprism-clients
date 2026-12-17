@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import UniformTypeIdentifiers
 
 typealias Message = [String: Any]
 let root = Bundle.main.resourceURL!
@@ -90,8 +91,10 @@ final class PairingHandler: NSObject, WKScriptMessageHandlerWithReply {
 
 final class ShellView: WKWebView {
   var tab = 0
+  var imageHost = ""
   var isShareHost = false
   var loaded = false
+  var hasPainted = false
   var pending: [Message] = []
   func send(_ m: Message) {
     if loaded { evaluateJavaScript("window.receive(\(json(m)))") } else { pending.append(m) }
@@ -100,10 +103,12 @@ final class ShellView: WKWebView {
 }
 
 final class TerminalWindow: NSWindow {
+  var sizeKey: String?
   var number = 0
   var active = 0
   var tabs: [Int] = []
-  var shell: ShellView? { contentView?.subviews.first as? ShellView }
+  let presentation = TabPresentation()
+  var shell: ShellView? { presentation.current as? ShellView }
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { true }
   override func sendEvent(_ event: NSEvent) {
@@ -203,12 +208,33 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     window.setFrame(frame, display: true)
   }
 
-  func makeWindow(_ id: Int, active: Int) -> TerminalWindow {
+  func windowDidMove(_ notification: Notification) {
+    guard let window = notification.object as? TerminalWindow, drag?.source !== window,
+      !window.inLiveResize else { return }
+    rememberFrame(window)
+  }
+  func windowDidResize(_ notification: Notification) {
+    guard let window = notification.object as? TerminalWindow, !window.inLiveResize else { return }
+    rememberFrame(window)
+  }
+  func windowDidEndLiveResize(_ notification: Notification) {
+    if let window = notification.object as? TerminalWindow { rememberFrame(window) }
+  }
+  func rememberFrame(_ window: TerminalWindow) {
+    guard let key = window.sizeKey, window.isVisible, !window.isMiniaturized,
+      !window.styleMask.contains(.fullScreen) else { return }
+    let displays = NSScreen.screens.map(WindowPlacement.Display.describe)
+    guard !displays.isEmpty else { return }
+    WindowPlacement(frame: window.frame, displays: displays).save(key)
+  }
+
+  func makeWindow(_ id: Int, active: Int, placement: Message?, bounds: NSRect?) -> TerminalWindow {
     let w = TerminalWindow(
       contentRect: NSRect(x: 0, y: 0, width: 950, height: 590),
       styleMask: [.titled, .miniaturizable, .closable, .resizable, .fullSizeContentView],
       backing: .buffered, defer: false)
     w.number = id
+    w.contentView = w.presentation
     w.isReleasedWhenClosed = false
     w.delegate = self
     w.minSize = NSSize(width: 480, height: 280)
@@ -217,19 +243,49 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     w.titlebarSeparatorStyle = .none
     w.isMovable = false
     w.collectionBehavior.insert(.fullScreenPrimary)
-    w.backgroundColor = NSColor(srgbRed: 0.075, green: 0.082, blue: 0.11, alpha: 1)
+    // Each tab paints its own background. The native frame and text stay opaque.
+    w.isOpaque = false
+    w.backgroundColor = .clear
     w.appearance = NSAppearance(named: .darkAqua)
+    let list = placement?["windows"] as? [Message] ?? []
+    let index = list.firstIndex { $0["id"] as? Int == id }
+    let key = "WindowSize." + (index.flatMap { list[$0]["sizeKey"] as? String } ?? "default")
+    let tiled = placement?["layout"] as? String == "tile" && list.count > 1
+    let saved = tiled ? nil : WindowPlacement.load(key)
+    let remembered = saved?.frame.size
+    let screens = NSScreen.screens
     if let drop = drops.removeValue(forKey: active) {
       if let neighbor = drop.neighbor, let anchor = windows[neighbor.id] {
         fitWindow(anchor, to: neighbor.frame)
       }
       fitWindow(w, to: drop.frame)
-    } else if cascade == .zero {
-      w.center()
+    } else if let saved, !windows.values.contains(where: { $0.sizeKey == key }),
+      let screen = saved.screenIndex(on: screens.map(WindowPlacement.Display.describe)) {
+      constrain(w, saved.frame, to: screens[screen].visibleFrame)
       cascade = NSPoint(x: w.frame.minX + 24, y: w.frame.maxY - 24)
     } else {
-      cascade = w.cascadeTopLeft(from: cascade)
+      let openingSize = remembered ?? w.frame.size
+      if let bounds {
+        w.setFrame(NSRect(origin: bounds.origin, size: openingSize), display: false)
+      }
+      if cascade == .zero {
+        w.center()
+        cascade = NSPoint(x: w.frame.minX + 24, y: w.frame.maxY - 24)
+      } else {
+        cascade = w.cascadeTopLeft(from: cascade)
+      }
+      if let bounds {
+        // AppKit may shrink a cascade as it approaches the screen edge.
+        // Use its upper left corner but restore the requested frame size.
+        let origin = NSPoint(x: w.frame.minX, y: w.frame.maxY - openingSize.height)
+        constrain(w, NSRect(origin: origin, size: openingSize), to: bounds)
+        if let index, let placement {
+          placeWorkspace(placement, w, list, index, bounds, remembered)
+        }
+      }
     }
+    // Never write the initial cascade, captured frame or automatic tile back as a resize.
+    w.sizeKey = tiled ? nil : key
     windows[id] = w
     return w
   }
@@ -244,7 +300,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     view.tab = id
     view.navigationDelegate = self
     view.setValue(false, forKey: "drawsBackground")
-    view.autoresizingMask = [.width, .height]
     views[id] = view
     view.send(["event": "init", "id": id, "platform": "mac", "fonts": fonts])
     view.loadFileURL(root.appendingPathComponent("index.html"), allowingReadAccessTo: root)
@@ -273,9 +328,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     post(["op": "close", "id": shell.tab])
   }
   // Placement applies to the new windows once. Subsequent tab and profile updates leave them alone.
-  func placeWorkspace(_ placement: Message, _ window: TerminalWindow, _ key: Int, _ bounds: NSRect) {
-    guard let list = placement["windows"] as? [Message],
-      let i = list.firstIndex(where: { $0["id"] as? Int == key }) else { return }
+  func placeWorkspace(_ placement: Message, _ window: TerminalWindow, _ list: [Message],
+                      _ i: Int, _ bounds: NSRect, _ remembered: NSSize?) {
     var rect = window.frame
     switch placement["layout"] as? String {
     case "saved":
@@ -291,10 +345,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     default: return
     }
     let screen = NSScreen.screens.first(where: { NSMouseInRect(NSPoint(x:rect.midX,y:rect.midY),$0.frame,false) })?.visibleFrame ?? bounds
-    rect.size.width = min(max(rect.width, window.minSize.width), screen.width)
-    rect.size.height = min(max(rect.height, window.minSize.height), screen.height)
-    rect.origin.x = max(screen.minX, min(screen.maxX - rect.width, rect.minX))
-    rect.origin.y = max(screen.minY, min(screen.maxY - rect.height, rect.minY))
+    if let remembered {
+      rect.origin.y = rect.maxY - remembered.height
+      rect.size = remembered
+    }
+    constrain(window, rect, to: screen)
+  }
+  func constrain(_ window: TerminalWindow, _ frame: NSRect, to screen: NSRect) {
+    let rect = WindowPlacement.fit(frame, minimum: window.minSize, to: screen)
     window.setFrame(rect, display: false)
   }
   func handle(_ m: Message) {
@@ -318,28 +376,27 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       let id = item["id"] as! Int
       let active = item["active"] as! Int
       let isNew = windows[id] == nil
-      let w = windows[id] ?? makeWindow(id, active: active)
-      if isNew, let placement, let bounds { placeWorkspace(placement, w, id, bounds) }
+      let w = windows[id] ?? makeWindow(id, active: active, placement: placement, bounds: bounds)
       let t = tabs[String(active)]!
       let name = item["name"] as! String
       let tab = t["name"] as! String
       w.title = !name.isEmpty ? name : (!tab.isEmpty ? tab : (t["title"] as! String))
       w.tabs = item["tabs"] as! [Int]
-      let container = w.contentView!
-      for k in w.tabs where views[k] == nil { _ = makeView(k, frame: container.bounds) }
+      let container = w.presentation
+      for k in w.tabs where views[k] == nil {
+        let shell = makeView(k, frame: container.bounds)
+        shell.imageHost = tabs[String(k)]?["sshHost"] as? String ?? ""
+      }
       let view = views[active]!
       if w.shell !== view {
-        w.shell?.removeFromSuperview()
-        view.removeFromSuperview()
-        view.frame = container.bounds
-        container.addSubview(view)
+        container.select(view, alreadyPainted: view.hasPainted)
         w.makeFirstResponder(view)
       }
       w.active = active
       if isNew && focus != active { w.orderFront(nil) }
       if focus == active {
         if w.isMiniaturized { w.deminiaturize(nil) }
-        w.makeKeyAndOrderFront(nil)
+        if !w.isKeyWindow { w.makeKeyAndOrderFront(nil) }
         w.makeFirstResponder(view)
       }
     }
@@ -389,13 +446,32 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       let m = message.body as? Message, let op = m["op"] as? String
     else { return }
     let w = v.window as? TerminalWindow
-    if op.hasPrefix("share") && (m["id"] as? Int != v.tab ||
-       v.isShareHost != ["shareState", "shareInput", "shareEnd"].contains(op)) { return }
+    if op.hasPrefix("share") &&
+       !allowsShareMessage(op, sender: m["id"] as? Int, view: v.tab, isHost: v.isShareHost) { return }
     switch op {
     case "loaded":
       v.loaded = true
       v.pending.forEach { v.send($0) }
       v.pending = []
+    case "firstPaint":
+      v.hasPainted = true
+      w?.presentation.didPaint(v)
+    case "chooseWallpaper":
+      guard let w, w.shell === v, let request = m["request"] as? Int else { return }
+      let picker = NSOpenPanel()
+      picker.allowedContentTypes = [.jpeg, .png, .webP, .heic]
+      picker.beginSheetModal(for: w) { result in
+        guard result == .OK, let url = picker.url else {
+          v.send(["event":"wallpaperPicked", "request":request])
+          return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+          let data = wallpaperJPEG(url)
+          DispatchQueue.main.async {
+            v.send(["event":"wallpaperPicked", "request":request, "data":data ?? ""])
+          }
+        }
+      }
     case "captureWorkspace":
       var frames = [String:Message]()
       for (key, window) in windows {
@@ -419,7 +495,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       if let w = w, NSEvent.pressedMouseButtons & 1 != 0 {
         drag = (w, m["tab"] as? Int ?? 0, NSEvent.mouseLocation, w.frame.origin)
       }
-    case "zoom": w?.zoom(nil)
+    case "zoom":
+      if let w, !w.styleMask.contains(.fullScreen) { w.zoom(nil) }
     case "debug": NSLog("Prism: %@", m["text"] as? String ?? "")
     default: post(m)
     }
@@ -484,6 +561,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     let end = event.type == .leftMouseUp
     defer {
       if end {
+        // Custom title bar drags bypass AppKit's move loop. Persist only the final drop.
+        if dragging && (d.tab == 0 || d.source.tabs.count == 1) { rememberFrame(d.source) }
         drag = nil
         dragging = false
         preview?.close()
@@ -606,6 +685,104 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
       post(["op": "new", "window": true])
     }
   }
+  @objc func clipboardAction(_ item: NSMenuItem) {
+    let copy = item.keyEquivalent == "c"
+    let explicitImage = item.keyEquivalentModifierMask.contains(.shift)
+    func standard() {
+      if !explicitImage {
+        NSApp.sendAction(NSSelectorFromString(copy ? "copy:" : "paste:"), to: nil, from: item)
+      }
+    }
+    guard let w = NSApp.keyWindow as? TerminalWindow, let view = w.shell, view.loaded,
+      w.attachedSheet == nil else { standard(); return }
+    if copy {
+      view.evaluateJavaScript("copyTerminalSelection()") { result, _ in
+        if result as? Bool != true, w.isKeyWindow, w.shell === view { standard() }
+      }
+      return
+    }
+    let board = NSPasteboard.general
+    guard let type = board.availableType(from: ImagePaste.types),
+      explicitImage || board.availableType(from: [.string]) == nil else {
+      if explicitImage { view.send(["event":"error", "text":"Copy an image or screenshot first."]) }
+      standard()
+      return
+    }
+    let change = board.changeCount
+    view.evaluateJavaScript("canPasteImage()") { result, _ in
+      guard w.isKeyWindow, w.shell === view, board.changeCount == change else { return }
+      guard result as? Bool == true else { standard(); return }
+      guard let bytes = board.data(forType: type) else {
+        view.send(["event":"error", "text":"Couldn’t read the clipboard image."])
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async {
+        let png = ImagePaste.png(bytes)
+        DispatchQueue.main.async {
+          guard w.isKeyWindow, w.shell === view, w.attachedSheet == nil else { return }
+          guard let png else {
+            view.send(["event":"error", "text":"Couldn’t convert this image. Try a smaller screenshot."])
+            return
+          }
+          self.confirmImage(png, view: view, window: w)
+        }
+      }
+    }
+  }
+
+  func confirmImage(_ png: Data, view: ShellView, window: TerminalWindow) {
+    let prompt = NSAlert()
+    prompt.messageText = "Paste image over SSH?"
+    prompt.icon = NSImage(data: png)
+    let size = ByteCountFormatter.string(fromByteCount: Int64(png.count), countStyle: .file)
+    prompt.informativeText = "Upload a private \(size) PNG to /tmp and paste its path here. Check that this is the host running Claude. The file stays on that host."
+    let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 310, height: 24))
+    field.placeholderString = "SSH alias or user@host"
+    field.stringValue = view.imageHost
+    prompt.accessoryView = field
+    prompt.addButton(withTitle: "Upload & Paste")
+    prompt.addButton(withTitle: "Cancel")
+    prompt.window.initialFirstResponder = field
+    prompt.beginSheetModal(for: window) { response in
+      guard response == .alertFirstButtonReturn, window.shell === view else { return }
+      let host = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard ImagePaste.validHost(host) else {
+        view.send(["event":"error", "text":"Use an SSH alias or user@host. Set ports in your SSH config."])
+        return
+      }
+      self.uploadImage(png, host: host, view: view, window: window)
+    }
+  }
+
+  func uploadImage(_ png: Data, host: String, view: ShellView, window: TerminalWindow) {
+    let progress = NSAlert()
+    progress.messageText = "Uploading image to " + host + "…"
+    progress.addButton(withTitle: "Cancel")
+    let process = Process()
+    let upload = ImagePaste.Upload()
+    progress.beginSheetModal(for: window) { response in
+      guard response == .stop || response == .abort else {
+        if process.isRunning { process.terminate() }
+        return
+      }
+      guard window.shell === view, self.views[view.tab] === view else { return }
+      if response == .stop {
+        view.imageHost = host
+        view.send(["event":"imagePath", "path":upload.path])
+      } else {
+        view.send(["event":"error", "text":"Upload failed. Check SSH key access, known hosts and /tmp on " + host + "."])
+      }
+    }
+    DispatchQueue.global(qos: .userInitiated).async {
+      let sent = upload.send(png, host: host, process: process)
+      DispatchQueue.main.async {
+        // AppKit can present an alert with a sheet parent but no attachedSheet.
+        guard progress.window.sheetParent === window else { return }
+        window.endSheet(progress.window, returnCode: sent ? .stop : .abort)
+      }
+    }
+  }
+
   func menu() {
     let bar = NSMenu()
     func group(_ title: String) -> NSMenu {
@@ -653,11 +830,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMess
     item(saved, "Saved Workspaces…", "workspaces", "b", shift)
     let edit = group("Edit")
     for (title, sel, key) in [
-      ("Undo", "undo:", "z"), ("Cut", "cut:", "x"), ("Copy", "copy:", "c"),
-      ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a"),
+      ("Undo", "undo:", "z"), ("Cut", "cut:", "x"),
     ] {
       edit.addItem(withTitle: title, action: NSSelectorFromString(sel), keyEquivalent: key)
     }
+    for (title, key, flags) in [
+      ("Copy", "c", NSEvent.ModifierFlags.command), ("Paste", "v", .command),
+      ("Paste Image over SSH…", "v", shift)
+    ] {
+      let command = edit.addItem(withTitle: title, action: #selector(clipboardAction(_:)), keyEquivalent: key)
+      command.keyEquivalentModifierMask = flags
+      command.target = self
+    }
+    edit.addItem(withTitle: "Select All", action: NSSelectorFromString("selectAll:"), keyEquivalent: "a")
     item(edit, "Find…", "find", "f")
     item(edit, "Clear Scrollback", "clear", "k")
     let view = group("View")

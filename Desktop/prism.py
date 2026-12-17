@@ -4,6 +4,7 @@ import math
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from time import monotonic
 
 if __package__:
     from .workspace_store import credential
@@ -12,17 +13,31 @@ else:
     from workspace_store import credential
     import window_snap
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QPoint, QTimer, QUrl, Qt, Signal, Slot
-from PySide6.QtGui import QCursor, QFontDatabase, QColor, QIcon, QDesktopServices
+from PySide6.QtCore import QBuffer, QIODevice, QObject, QProcess, QProcessEnvironment, QPoint, QSettings, QSize, QTimer, QUrl, Qt, Signal, Slot
+from PySide6.QtGui import QImageReader, QCursor, QFontDatabase, QColor, QIcon, QDesktopServices
 from PySide6.QtWebChannel import QWebChannel
 from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineSettings, QWebEngineProfile
 from PySide6.QtWebEngineWidgets import QWebEngineView
-from PySide6.QtWidgets import QApplication, QWidget, QStackedLayout, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QApplication, QWidget, QStackedLayout, QMessageBox
 
 ROOT = Path(__file__).resolve().parents[1]
 PLATFORM = "windows" if sys.platform == "win32" else "linux"
 INDEX = QUrl.fromLocalFile(str(ROOT / "Resources" / "index.html"))
 BINARY = ROOT / "target" / "release" / ("prism-core.exe" if PLATFORM == "windows" else "prism-core")
+
+
+def wallpaper_jpeg(path):
+    reader = QImageReader(path)
+    reader.setAutoTransform(True)
+    size = reader.size()
+    if max(size.width(), size.height()) > 2560:
+        reader.setScaledSize(size.scaled(2560, 2560, Qt.AspectRatioMode.KeepAspectRatio))
+    image = reader.read()
+    out = QBuffer()
+    out.open(QIODevice.OpenModeFlag.WriteOnly)
+    if image.isNull() or not image.save(out, "JPEG", 88) or out.size() > 6 * 1024 * 1024:
+        return ""
+    return bytes(out.data().toBase64()).decode("ascii")
 
 
 class Page(QWebEnginePage):
@@ -76,9 +91,11 @@ class Bridge(QObject):
         view = self.parent()
         msg = json.loads(payload)
         op = msg["op"]
-        if op.startswith("share") and (msg.get("id") != view.key or
-                view.is_host != (op in ("shareState", "shareInput", "shareEnd"))):
-            return
+        if op.startswith("share"):
+            allowed = (("shareState", "shareInput", "shareResize", "shareEnd") if view.is_host
+                       else ("shareStart", "shareAction", "shareFrame"))
+            if msg.get("id") != view.key or op not in allowed:
+                return
         if op == "loaded":
             view.loaded = True
             for item in view.pending:
@@ -88,10 +105,23 @@ class Bridge(QObject):
             self.vault.submit(msg)
         elif op == "drag":
             app.begin_drag(view.window(), msg["tab"])
+        elif op == "zoom":
+            window = view.window()
+            if isinstance(window, Window) and not window.isFullScreen():
+                if window.isMaximized():
+                    window.showNormal()
+                else:
+                    window.showMaximized()
         elif op == "browser":
             url=QUrl(msg["url"])
             if url.scheme()=="https" and url.fragment().startswith("enable="):
                 QDesktopServices.openUrl(url)
+        elif op == "chooseWallpaper" and view.isVisible() and not view.is_host:
+            path, _ = QFileDialog.getOpenFileName(view, "Choose wallpaper", "", "Images (*.png *.jpg *.jpeg *.webp)")
+            reply = dict(event="wallpaperPicked", request=msg["request"])
+            if path:
+                reply["data"] = wallpaper_jpeg(path)
+            view.send(reply)
         elif op == "copy":
             app.clipboard().setText(msg["text"])
         elif op == "paste":
@@ -110,7 +140,7 @@ class Session(QWebEngineView):
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.NoContextMenu)
         page = Page(app.profile, self)
         self.setPage(page)
-        page.setBackgroundColor(QColor("#13151d"))
+        page.setBackgroundColor(QColor("#13151d" if PLATFORM == "windows" else "transparent"))
         page.settings().setAttribute(QWebEngineSettings.WebAttribute.LocalContentCanAccessRemoteUrls, True)
         page.settings().setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanOpenWindows, False)
         self.channel = QWebChannel(page)
@@ -131,12 +161,32 @@ class Window(QWidget):
     def __init__(self, key):
         super().__init__()
         self.key = key
+        self.size_key = None
+        # On Windows Qt requires removing the native frame for translucent windows.
+        if PLATFORM != "windows":
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.stack = QStackedLayout(self)
         self.stack.setContentsMargins(0, 0, 0, 0)
         self.setMinimumSize(480, 280)
         self.resize(950, 590)
         self.retiring = False
         self.tabs = []
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.remember_frame()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        self.remember_frame()
+
+    def remember_frame(self):
+        if (not self.size_key or not self.isVisible() or self.isFullScreen()
+                or self.isMinimized() or self.isMaximized()):
+            return
+        app.sizes.setValue(self.size_key + "/desktop", app.desktop_layout())
+        app.sizes.setValue(self.size_key + "/position", self.pos())
+        app.sizes.setValue(self.size_key, self.size())
 
     def closeEvent(self, event):
         if self.retiring:
@@ -153,6 +203,7 @@ class Prism(QApplication):
         self.setWindowIcon(QIcon(str(ROOT / "Resources" / "icon.png")))
         self.fonts = QFontDatabase.families()
         self.profile = QWebEngineProfile(self)
+        self.sizes = QSettings("TerminalPrism", "Prism")
         self.windows = {}
         self.views = {}
         self.timer = QTimer(self)
@@ -162,7 +213,10 @@ class Prism(QApplication):
         self.previews = []
         self.core = QProcess(self)
         self.core.setProcessChannelMode(QProcess.ProcessChannelMode.ForwardedErrorChannel)
-        self.core.readyReadStandardOutput.connect(self.read)
+        self.drain = QTimer(self)
+        self.drain.setSingleShot(True)
+        self.drain.timeout.connect(self.read)
+        self.core.readyReadStandardOutput.connect(self.schedule_read)
         self.core.finished.connect(self.quit)
         self.aboutToQuit.connect(self.shutdown)
         if self.keyboardModifiers() & Qt.KeyboardModifier.ShiftModifier:
@@ -184,8 +238,18 @@ class Prism(QApplication):
                              for k, w in self.windows.items()}
         self.core.write((json.dumps(msg) + "\n").encode())
 
+    def schedule_read(self):
+        if not self.drain.isActive():
+            self.drain.start(0)
+
     def read(self):
+        # A busy PTY can refill the pipe continuously. Leave time for
+        # native clicks, painting and WebChannel callbacks between batches.
+        deadline = monotonic() + 0.005
         while self.core.canReadLine():
+            if monotonic() >= deadline:
+                self.drain.start(1)
+                break
             msg = json.loads(bytes(self.core.readLine()))
             if msg["event"] == "layout":
                 self.layout_windows(msg)
@@ -199,7 +263,25 @@ class Prism(QApplication):
             elif msg["id"] in self.views:
                 self.views[msg["id"]].send(msg)
 
-    def place_workspace(self, window, position, placement, bounds):
+    def desktop_layout(self):
+        return json.dumps(sorted(
+            (s.name(), s.model(), s.serialNumber(), s.geometry().getRect(),
+             s.devicePixelRatio(), s == self.primaryScreen()) for s in self.screens()
+        ))
+
+    def saved_position(self, key, size):
+        if not size or any(w.size_key == key for w in self.windows.values()):
+            return None
+        if self.sizes.value(key + "/desktop") != self.desktop_layout():
+            return None
+        point = self.sizes.value(key + "/position")
+        if not isinstance(point, QPoint):
+            return None
+        screen = self.screenAt(point + QPoint(size.width() // 2, size.height() // 2))
+        if screen:
+            return point, screen.availableGeometry()
+
+    def place_workspace(self, window, position, placement, bounds, remembered=None):
         item = placement["windows"][position]
         x, y = bounds.x(), bounds.y()
         width, height = window.width(), window.height()
@@ -223,6 +305,8 @@ class Prism(QApplication):
         else:
             x += 30 * (position % 9)
             y += 30 * (position % 9)
+        if remembered:
+            width, height = remembered.width(), remembered.height()
         width = min(bounds.width(), max(width, window.minimumWidth()))
         height = min(bounds.height() - 32, max(height, window.minimumHeight()))
         window.resize(width, height)
@@ -237,12 +321,27 @@ class Prism(QApplication):
         for info in data["windows"]:
             key, active = info["id"], info["active"]
             drop = None
-            if key not in self.windows:
-                self.windows[key] = Window(key)
-                if key in positions:
-                    self.place_workspace(self.windows[key], positions[key], placement, bounds)
-                elif active in self.drops:
+            new = key not in self.windows
+            if new:
+                window = self.windows[key] = Window(key)
+                position = positions.get(key)
+                item = placement["windows"][position] if position is not None else {}
+                tiled = placement.get("layout") == "tile" and len(positions) > 1
+                size_key = None if tiled else "WindowSize/" + item.get("sizeKey", "default")
+                size = self.sizes.value(size_key) if size_key else None
+                if not isinstance(size, QSize) or size.isEmpty():
+                    size = None
+                restored = self.saved_position(size_key, size)
+                if active in self.drops:
                     drop = self.drops.pop(active)
+                elif restored:
+                    point, work_area = restored
+                    window.resize(size.boundedTo(work_area.size()))
+                    window.move(point)
+                elif position is not None:
+                    self.place_workspace(window, position, placement, bounds, size)
+                elif size:
+                    window.resize(min(bounds.width(), size.width()), min(bounds.height()-32, size.height()))
             window = self.windows[key]
             window.tabs = info["tabs"]
             tab = data["tabs"][str(active)]
@@ -261,6 +360,15 @@ class Prism(QApplication):
                     window.showNormal()
                 window.show()
                 focus = (window, self.views[active])
+            if new:
+                if restored and not drop:
+                    # Only after show() do we know the actual native frame margins.
+                    outer = window.frameGeometry()
+                    outer.setSize(outer.size().boundedTo(work_area.size()))
+                    outer.moveLeft(max(work_area.left(), min(point.x(), work_area.right() - outer.width() + 1)))
+                    outer.moveTop(max(work_area.top(), min(point.y(), work_area.bottom() - outer.height() + 1)))
+                    self.fit_window(window, outer.getRect())
+                window.size_key = size_key
             if drop:
                 # Measure native borders after show(), including the Windows title bar.
                 self.apply_drop(window, drop)

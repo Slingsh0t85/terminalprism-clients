@@ -2,14 +2,14 @@ import Foundation
 import Security
 import WebKit
 
-// Accept old records with no PIN. A present but corrupt verifier must never
-// become an unprotected link. Keep the original UTF-8 payload unchanged.
-func validWorkspaceCredential(_ value: String, key: String) -> Bool {
+// Allow the renderer to identify old PIN-free records on read and retire them.
+// New writes always require a verifier.
+func validWorkspaceCredential(_ value: String, key: String, reading: Bool = false) -> Bool {
   guard value.utf8.count <= 4096,
     let record = try? JSONSerialization.jsonObject(with: Data(value.utf8)) as? [String: Any],
     record["key"] as? String == key, record["pin"] == nil
   else { return false }
-  guard let pin = record["pinVerifier"] else { return true }
+  guard let pin = record["pinVerifier"] else { return reading }
   guard let verifier = pin as? String, verifier.utf8.count == 66 else { return false }
   return verifier.range(
     of: #"^[a-zA-Z0-9_-]{22}\.[a-zA-Z0-9_-]{43}$"#, options: .regularExpression
@@ -37,7 +37,7 @@ private actor WorkspaceSecrets {
       let status = SecItemCopyMatching(lookup as CFDictionary, &result)
       if status == errSecItemNotFound { return "" }
       guard status == errSecSuccess, let bytes = result as? Data, bytes.count <= 4096,
-        let text = String(data: bytes, encoding: .utf8), validWorkspaceCredential(text, key: key)
+        let text = String(data: bytes, encoding: .utf8), validWorkspaceCredential(text, key: key, reading: true)
       else { throw VaultFailure() }
       return text
     case "put":

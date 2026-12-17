@@ -1,6 +1,7 @@
 'use strict';
 const $ = (id) => document.getElementById(id);
 const paths = {
+  copy: 'M9 9h12v12H9z M15 6V3H3v12h3',
   plus: 'M12 5v14M5 12h14',
   down: 'm6 9 6 6 6-6',
   close: 'm6 6 12 12M6 18 18 6',
@@ -41,6 +42,7 @@ let id = 0,
   nativeSend;
 let zoom = 0,
   ended = false,
+  firstPaintPending = true,
   toastTimer,
   lastTheme,
   openPanel = '',
@@ -56,6 +58,7 @@ function toast(s) {
   toastTimer = setTimeout(() => ($('toast').hidden = true), 3500);
 }
 function hide() {
+  if (openPanel === 'editor') wallpaperPicked = null;
   panel.hidden = true;
   panel.replaceChildren();
   openPanel = '';
@@ -267,7 +270,7 @@ function tabConnectionMenu(anchor) {
       ...(win.share
         ? ['<p class="link-owner">Ending this tab link leaves window access in place.</p>']
         : []),
-      ...(session.active || session.status === 'Waiting for viewer access code'
+      ...(session.active || session.status === 'Waiting for viewer PIN'
         ? [[icon('link'), 'Disconnect viewer', current(() => session.command('disconnect'))]]
         : []),
       [icon('settings'), 'Link details…', current(() => session.panel())],
@@ -281,8 +284,38 @@ function tabConnectionMenu(anchor) {
     anchor,
   );
 }
+// Progress indicators often update OSC titles for every output burst.
+// Send the first title immediately and coalesce intermediate animation frames.
+let titleTimer, pendingTitle;
+function queueTitle(text) {
+  if (titleTimer) {
+    pendingTitle = text;
+    return;
+  }
+  post('title', { text });
+  titleTimer = setTimeout(() => {
+    titleTimer = null;
+    if (pendingTitle !== undefined) {
+      const latest = pendingTitle;
+      pendingTitle = undefined;
+      queueTitle(latest);
+    }
+  }, 180);
+}
+function buttonContent(button, html) {
+  if (button.dataset.html === html) return;
+  button.dataset.html = html;
+  button.innerHTML = html;
+}
 function chromeBar() {
   const tabs = $('tabs');
+  // Keep buttons mounted across title changes. Replacing a pressed button
+  // between pointer-down and pointer-up loses the click in both web views.
+  const structure = JSON.stringify(win.tabs.map((key) => {
+    const t = state.tabs[key], p = getProfile(t.profile);
+    return [key, t.tmux, t.linked, t.viewer, t.email, p.name, p.accent, p.bg, p.fg,
+      win.share?.linked, win.share?.email, key === win.share?.selected];
+  }));
   const html = win.tabs
     .map((key) => {
       const t = state.tabs[key],
@@ -312,7 +345,7 @@ function chromeBar() {
         '" style="' +
         esc(colors) +
         '" title="' +
-        esc(title(t) + ' · ' + p.name + ' — Drag to move, double-click to rename') +
+        esc(title(t) + ' · ' + p.name + ' — Drag to move, double-click to rename, middle-click to close') +
         '">' +
         (t.tmux ? icon('tmux') : '') +
         '<span>' +
@@ -344,11 +377,41 @@ function chromeBar() {
       );
     })
     .join('');
-  if (tabs.dataset.html !== html) {
+  if (tabs.dataset.structure === structure && tabs.dataset.html !== html) {
+    for (const el of tabs.children) {
+      const t = state.tabs[el.dataset.tab];
+      const label = el.querySelector('span');
+      if (label.textContent === title(t)) continue;
+      const name = title(t);
+      label.textContent = name;
+      el.title = name + ' · ' + getProfile(t.profile).name + ' — Drag to move, double-click to rename, middle-click to close';
+      el.querySelector('.tab-profile').setAttribute('aria-label', 'Change profile for ' + name);
+      const link = el.querySelector('.tab-link');
+      link.setAttribute('aria-label', name + ' · ' + link.title);
+      el.querySelector('.tab-close').setAttribute('aria-label', 'Close ' + name);
+    }
+    tabs.dataset.html = html;
+  } else if (tabs.dataset.structure !== structure) {
+    tabs.dataset.structure = structure;
     tabs.dataset.html = html;
     tabs.innerHTML = html;
     for (const el of tabs.children) {
       const key = Number(el.dataset.tab);
+      // Pair the press and release on the same tab, including on WebKit without auxclick.
+      let middlePressed = false;
+      el.onmousedown = (e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        middlePressed = true;
+      };
+      el.onmouseleave = () => {
+        middlePressed = false;
+      };
+      el.onmouseup = (e) => {
+        if (e.button !== 1 || !middlePressed) return;
+        middlePressed = false;
+        closeTab(key);
+      };
       el.onclick = (e) => {
         const button = e.target.closest('button');
         if (button?.classList.contains('tab-close')) closeTab(key);
@@ -383,8 +446,8 @@ function chromeBar() {
   }
   $('space').textContent = win.name;
   const matching = win.tabs.every((k) => state.tabs[k].profile === tab.profile);
-  $('profile').innerHTML =
-    icon('window') + '<span>' + (matching ? esc(profile.name) : 'Mixed') + '</span>' + icon('down');
+  buttonContent($('profile'),
+    icon('window') + '<span>' + (matching ? esc(profile.name) : 'Mixed') + '</span>' + icon('down'));
   remote?.rename();
   renderLink();
 }
@@ -397,15 +460,41 @@ function renderLink() {
     ? ['Window', shared.status, shared.email, win.name].filter(Boolean).join(' · ')
     : 'Share entire window';
   link.setAttribute('aria-label', link.title);
-  link.innerHTML =
+  buttonContent(link,
     icon(shared?.linked ? 'linked' : 'link') +
-    (shared ? '<span class="cut">' + esc(shared.email || shared.status) + '</span>' : '');
+    (shared ? '<span class="cut">' + esc(shared.email || shared.status) + '</span>' : ''));
+}
+let titlePress = null;
+// Window-relative coordinates stay nearly constant while the window follows the mouse.
+function titleMoved(e) {
+  return Math.hypot(e.screenX - titlePress.x, e.screenY - titlePress.y) >= 5;
 }
 $('bar').onmousedown = (e) => {
-  if (e.button === 0 && !e.target.closest('button'))
-    post('drag', { tab: Number(e.target.closest('.tab')?.dataset.tab || 0) });
+  titlePress = null;
+  if (e.button !== 0 || e.target.closest('button') || (platform === 'mac' && e.ctrlKey)) return;
+  const tab = e.target.closest('.tab');
+  if (tab) return post('drag', { tab: Number(tab.dataset.tab) });
+  titlePress = { x: e.screenX, y: e.screenY };
+  // AppKit tracks a drag threshold. Qt's system move takes over the mouse immediately.
+  if (platform === 'mac') post('drag', { tab: 0 });
 };
-$('space').ondblclick = () => rename(true);
+document.addEventListener('mousemove', (e) => {
+  if (!titlePress || !titleMoved(e)) return;
+  titlePress = null;
+  if (platform !== 'mac' && (e.buttons & 1)) post('drag', { tab: 0 });
+});
+document.addEventListener('mouseup', (e) => {
+  if (!titlePress || e.button !== 0) return;
+  const clicked = !titleMoved(e) && e.target.closest('#bar') && !e.target.closest('.tab, button');
+  titlePress = null;
+  // Use the system double-click interval and keep the drag guard above.
+  if (clicked && e.detail === 2) post('zoom');
+});
+$('bar').oncontextmenu = (e) => {
+  if (e.target.closest('.tab, button')) return;
+  e.preventDefault();
+  rename(true);
+};
 $('tabs').onwheel = (e) => {
   if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) $('tabs').scrollLeft += e.deltaY;
 };
@@ -626,28 +715,86 @@ document.addEventListener(
   },
   true,
 );
+// A PTY has a single grid. Track the last local size for background tabs,
+// and keep independent requests on the tab and window link lifetimes.
+let localSize;
 function fit() {
-  if (!term || win.active !== id) return;
-  const cell = term.dimensions?.css.cell;
-  if (!cell?.width || !cell.height) return;
-  const cols = Math.max(2, Math.floor(($('screen').clientWidth - 14) / cell.width));
-  const rows = Math.max(1, Math.floor($('screen').clientHeight / cell.height));
+  if (!term) return;
+  const cell = PrismFont.cell(term);
+  const screen = $('screen');
+  if (win.active === id && cell?.width && cell.height && screen.clientWidth && screen.clientHeight) {
+    localSize = {
+      cols: Math.max(2, Math.floor((screen.clientWidth - 14) / cell.width)),
+      rows: Math.max(1, Math.floor(screen.clientHeight / cell.height)),
+    };
+  }
+  localSize ??= size();
+  const requested = viewportOwner?.viewport;
+  const { cols, rows } = requested || localSize;
+  screen.classList.toggle('remote-size', !!requested);
+  screen.title = requested ? 'Following the browser. Click or type to use this window’s size.' : '';
+  if (term.element && cell?.width && cell.height) {
+    const width = Math.ceil(cols * cell.width + 14);
+    const height = Math.ceil(rows * cell.height);
+    const scale = Math.min(1, screen.clientWidth / width, screen.clientHeight / height);
+    const style = term.element.style;
+    style.width = requested ? width + 'px' : '';
+    style.height = requested ? height + 'px' : '';
+    style.transform = requested && scale > 0 && scale < 1 ? 'scale(' + scale + ')' : '';
+  }
   if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
 }
 const size = () => ({ cols: term.cols, rows: term.rows });
+// Native Edit commands must leave WebKit's ordinary text controls alone.
+function canPasteImage() {
+  return !!term && !ended && panel.hidden && win?.active === id;
+}
+function copyTerminalSelection() {
+  if (!panel.hidden || win?.active !== id || !term?.hasSelection()) return false;
+  post('copy', { text: term.getSelection() });
+  return true;
+}
 function input(bytes) {
   if (ended) return;
   const data = typeof bytes === 'string' ? new TextEncoder().encode(bytes) : bytes;
   for (let i = 0; i < data.length; i += 16384)
     post('input', { text: btoa(String.fromCharCode(...data.subarray(i, i + 16384))) });
 }
+// Track the normal buffer independently. tmux and other full-screen apps
+// own their alternate screen and copy mode. Never send them navigation keys.
+function followOutput(view) {
+  const normal = view.buffer.normal;
+  let following = normal.viewportY === normal.baseY;
+  let base = normal.baseY;
+  view.onScroll(() => {
+    if (view.buffer.active.type !== 'normal') return;
+    // New output can move the base before the display catches up. Only
+    // a change of viewport within the existing history pauses following.
+    if (normal.baseY === base || normal.viewportY === normal.baseY)
+      following = normal.viewportY === normal.baseY;
+    base = normal.baseY;
+  });
+  function sync() {
+    if (view.buffer.active.type !== 'normal') return;
+    base = normal.baseY;
+    if (following && normal.viewportY !== base) view.scrollToBottom();
+    if (normal.viewportY === base) following = true;
+  }
+  view.onWriteParsed(sync);
+  view.onResize(sync);
+}
 function start() {
+  const appearance = terminalOptions();
   term = new Terminal({
     allowProposedApi: true,
     scrollback: 12000,
+    scrollOnUserInput: false,
     macOptionIsMeta: true,
+    // Drag locally even when tmux or Claude enables mouse reporting.
+    // Option forwards the gesture. xterm still forwards the wheel normally.
+    mouseEventsRequireAlt: platform === 'mac',
     minimumContrastRatio: 1,
-    ...terminalOptions(),
+    ...appearance,
   });
   term.loadAddon(new Unicode11Addon.Unicode11Addon());
   term.unicode.activeVersion = '11';
@@ -656,9 +803,18 @@ function start() {
   serial = new SerializeAddon.SerializeAddon();
   term.loadAddon(serial);
   term.open($('screen'));
+  followOutput(term);
+  // xterm also emits device reports via onData. Only user interaction
+  // should reclaim the grid, so listen for physical input separately.
+  $('screen').onpointerdown = () => {
+    takeLocalControl();
+    term.focus();
+  };
+  $('screen').onpaste = $('screen').onbeforeinput = takeLocalControl;
+  term.onKey(takeLocalControl);
   term.onData(input);
   term.onBinary((s) => input(Uint8Array.from(s, (c) => c.charCodeAt(0))));
-  term.onTitleChange((text) => post('title', { text }));
+  term.onTitleChange(queueTitle);
   if (platform === 'windows')
     term.parser.registerOscHandler(7, (s) => {
       try {
@@ -682,7 +838,8 @@ function start() {
 function receive(m) {
   switch (m.event) {
     case 'init':
-      ({ id, fonts, platform } = m);
+      ({ id, platform } = m);
+      fonts = PrismFont.choices(m.fonts, platform);
       document.body.className = platform;
       break;
     case 'shareHost':
@@ -690,6 +847,12 @@ function receive(m) {
       return;
     case 'shareFrame':
       windowHost?.frame(m);
+      return;
+    case 'shareResize':
+      if (windowFeed?.ready && win.share?.control && m.host === windowFeed.host &&
+          m.stream === windowFeed.stream && !ended) {
+        setViewport(windowFeed, m);
+      }
       return;
     case 'shareAction':
       if (windowHost) {
@@ -731,6 +894,12 @@ function receive(m) {
       if (win.active === id) {
         fit();
         if (m.focus === id && panel.hidden) term.focus();
+        if (platform === 'mac' && firstPaintPending) {
+          firstPaintPending = false;
+          // The first callback runs before paint. Give WebKit a frame to
+          // composite the themed window before native code removes the old tab.
+          requestAnimationFrame(() => requestAnimationFrame(() => post('firstPaint')));
+        }
       }
       break;
     case 'data': {
@@ -757,9 +926,24 @@ function receive(m) {
         if (e.key === 'Enter') post('close');
       });
       break;
+    case 'wallpaperPicked':
+      receiveWallpaper(m);
+      break;
+    case 'background':
+      receiveBackground(m);
+      break;
     case 'workspaceSnapshot':
       editWorkspace(m.workspace);
       break;
+    case 'profilesApplied': {
+      const button = $('apply');
+      if (button && openPanel === 'editor') {
+        button.textContent = 'Applied';
+        clearTimeout(button.resetLabel);
+        button.resetLabel = setTimeout(() => (button.textContent = 'Apply'), 1200);
+      }
+      break;
+    }
     case 'workspacesSaved':
       hide();
       toast('Workspaces saved');
@@ -770,7 +954,13 @@ function receive(m) {
     case 'error':
       toast(m.text);
       break;
+    case 'imagePath':
+      if (!canPasteImage()) return;
+      takeLocalControl();
+      term.paste(m.path);
+      break;
     case 'paste':
+      takeLocalControl();
       term.paste(m.text);
       break;
     case 'action':
@@ -783,7 +973,10 @@ function receive(m) {
       }
       break;
     case 'control':
-      if (panel.hidden) input(Uint8Array.of(m.code));
+      if (panel.hidden) {
+        takeLocalControl();
+        input(Uint8Array.of(m.code));
+      }
       break;
     case 'drop':
       $('drop').textContent = win.share

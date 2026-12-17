@@ -22,6 +22,7 @@ struct Plan {
     key: String,
 }
 struct PlannedWindow {
+    size_key: String,
     name: String,
     frame: Value,
     active: usize,
@@ -63,7 +64,8 @@ fn plan(
     };
     let mut count = 0;
     let mut ids = HashSet::new();
-    for window in windows {
+    let mut window_ids = HashSet::new();
+    for (index, window) in windows.iter().enumerate() {
         let tabs = window["tabs"]
             .as_array()
             .filter(|v| !v.is_empty())
@@ -73,7 +75,17 @@ fn plan(
             return Err("Use up to 32 tabs per workspace.".into());
         }
         let active = (window["active"].as_u64().unwrap_or(0) as usize).min(tabs.len() - 1);
+        // Existing workspaces have persistent tab IDs but no window IDs.
+        let identity = window["id"].as_str().or_else(|| tabs[0]["id"].as_str());
+        if let Some(id) = identity {
+            if id.is_empty() || id.len() > 128 || !window_ids.insert(id) {
+                return Err("Window identifiers must be unique.".into());
+            }
+        }
+        let identity = identity.map_or_else(|| json!(index), |id| json!(id));
         let mut w = PlannedWindow {
+            size_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(json!([key, identity]).to_string()),
             name: name(&window["name"]),
             active,
             frame: window["frame"].clone(),
@@ -146,7 +158,7 @@ impl App {
             if focus == 0 {
                 focus = window.active;
             }
-            placement.push(json!({"id":window.id, "frame":w.frame}));
+            placement.push(json!({"id":window.id, "frame":w.frame, "sizeKey":w.size_key}));
         }
         emit(
             json!({"event":"layout","windows":self.windows,"tabs":self.tabs,"settings":self.settings,"focus":focus,
@@ -251,6 +263,7 @@ impl App {
             Some(key) if workspaces && !key.is_empty() => Some(plan(&data, key, &self.home, true)?),
             _ => None,
         };
+        let imports = self.save_images(&data, &m["images"])?;
         let tmp = self.path.with_extension("tmp");
         let store = || -> io::Result<()> {
             fs::create_dir_all(self.path.parent().unwrap())?;
@@ -267,6 +280,8 @@ impl App {
             fs::rename(tmp, &self.path)
         };
         store().map_err(|e| format!("Could not save settings: {e}"))?;
+        imports.commit();
+        self.remove_unused_images(&data);
         self.settings = data;
         for tab in self.tabs.values_mut() {
             if !profile_ids.contains(&tab.profile) {
@@ -280,6 +295,8 @@ impl App {
         }
         if workspaces {
             emit(json!({"event":"workspacesSaved","id":id}));
+        } else if m["keepOpen"] == true {
+            emit(json!({"event":"profilesApplied","id":id}));
         }
         Ok(())
     }

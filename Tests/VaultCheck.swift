@@ -15,7 +15,8 @@ struct VaultCheck {
       let raw = try! JSONSerialization.data(withJSONObject: record)
       return validWorkspaceCredential(String(decoding: raw, as: UTF8.self), key: key)
     }
-    precondition(valid([:]))
+    precondition(!valid([:]))
+    precondition(validWorkspaceCredential(#"{"key":"\#(key)"}"#, key: key, reading: true))
     precondition(valid(["pinVerifier": verifier]))
     let bad: [Any] = [NSNull(), false, 123456, "", [verifier], verifier + "\n",
       verifier.replacingOccurrences(of: ".", with: "/"), verifier.dropLast().description]

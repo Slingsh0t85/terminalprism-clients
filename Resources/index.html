@@ -12,13 +12,14 @@
     <link rel="stylesheet" href="workspaces.css" />
   </head>
   <body>
+    <div class="backdrop" id="backdrop" aria-hidden="true"></div>
     <header id="bar">
       <div id="tabs"></div>
       <div class="pair">
         <button id="add" title="New tab in this directory"></button
         ><button id="options" title="New window, tmux or saved workspace"></button>
       </div>
-      <div id="space" title="Double-click to name this window"></div>
+      <div id="space" title="Double-click to maximise or restore, drag to move, right-click to name the window"></div>
       <button id="profile" title="Apply a profile to all tabs in this window"></button>
       <button id="link" title="Share entire window"></button
       ><button id="sessions" title="Switch session"></button>
@@ -31,8 +32,10 @@
     <script src="Vendor/addon-unicode11.js"></script>
     <script src="Vendor/addon-search.js"></script>
     <script src="Vendor/addon-serialize.js"></script>
+    <script src="terminal-font.js"></script>
     <script src="channel.js"></script>
     <script src="app.js"></script>
+    <script src="theme.js"></script>
     <script src="profiles.js"></script>
     <script src="workspaces.js"></script>
     <script src="workspace-link.js"></script>

@@ -73,6 +73,13 @@ function harness(persistent = true) {
         sessions.push(opts);
         return {
           stop: () => opts.onClose(),
+          // The transport tests exercise real transcript-bound proofs. Here the
+          // mock accepts a test token only for the configured PIN.
+          async acceptPin(token) {
+            const salt = opts.pinVerifier.slice(0, 22);
+            if (!cryptoChannel.validPin(token)) return false;
+            return opts.pinVerifier === await cryptoChannel.derivePinVerifier(token, salt);
+          },
           send(frame) {
             frames.push(frame);
           },
@@ -95,6 +102,7 @@ function harness(persistent = true) {
     serial: { serialize: () => '' },
     input: (text) => input.push(text),
     size: () => ({ cols: 80, rows: 24 }),
+    fit() {},
     terminalOptions: () => ({ theme: {} }),
     boot() {},
     renderLink() {},
@@ -121,7 +129,7 @@ function harness(persistent = true) {
     for (let i = 0; i < 200 && !check(); i++) await new Promise((r) => setTimeout(r, 2));
     assert(check(), alerts.join(' '));
   };
-  const pair = async (code = '') => {
+  const pair = async (code = 'Test99') => {
     await context.restoreWorkspaceLink();
     await context.beginLink(
       new URL('https://app.terminalprism.com/'),
@@ -243,6 +251,7 @@ for (const persistent of [false, true]) {
     const host = sessions[0];
     host.onReady();
     host.onVerified();
+    await host.onMessage({ type: 'pin', proof: 'Test99' });
     host.onMessage({ type: 'input', text: 'first' });
     assert.deepEqual(input, ['first']);
     assert.equal(context.openPanel, '');
@@ -266,6 +275,7 @@ for (const persistent of [false, true]) {
     assert.equal(el('viewerControls').hidden, true);
     const previous = dialogs.length;
     current.onVerified();
+    await current.onMessage({ type: 'pin', proof: 'Test99' });
     assert.equal(dialogs.length, previous);
     assert.equal(el('viewerControls').hidden, false);
     assert.equal(context.openPanel, 'link');
@@ -288,6 +298,7 @@ for (const persistent of [false, true]) {
       const host = sessions[0];
       host.onReady();
       host.onVerified();
+      await host.onMessage({ type: 'pin', proof: 'Test99' });
       await wait(() => [...timers.values()].includes(5000));
       await tick(5000);
       assert.equal(calls.filter((m) => m.phase === 'ready' && m.heartbeat === '1').length, 2);
@@ -312,6 +323,7 @@ for (const persistent of [false, true]) {
     const host = sessions[0];
     host.onReady();
     host.onVerified();
+    await host.onMessage({ type: 'pin', proof: 'Test99' });
     await wait(() => [...timers.values()].includes(5000));
     auth.revoked = true;
     await tick(5000);
@@ -385,6 +397,7 @@ test('a failed server revoke still stops local sharing and reports incomplete co
   const host = sessions[0];
   host.onReady();
   host.onVerified();
+  await host.onMessage({ type: 'pin', proof: 'Test99' });
   auth.disableFails = true;
   context.linkPanel();
   el('stop').onclick();
@@ -410,6 +423,7 @@ test('a code set in the link panel protects each connection and survives workspa
     alerts,
     tick,
     auth,
+    dialogs,
     timers,
   } = harness();
   const pin = 'Build09z';
@@ -417,24 +431,17 @@ test('a code set in the link panel protects each connection and survives workspa
   context.linkPanel();
   el('mode').value = 'control';
   el('rememberTab').checked = true;
-  el('requireCode').checked = true;
-  el('linkCode').focus = () => {};
-  el('requireCode').onchange();
-  assert.equal(el('linkCodeFields').hidden, false);
+  assert.doesNotMatch(dialogs.at(-1), /requireCode|confirmCode/);
+  assert.match(dialogs.at(-1), /id="linkCode"[^>]*required/);
   for (const bad of ['', 'abcde', '1234567890123', 'abcdef!', ' 123456']) {
-    el('linkCode').value = el('confirmCode').value = bad;
+    el('linkCode').value = bad;
     await el('make').onclick();
     assert.match(alerts.at(-1), /6–12/);
   }
   el('linkCode').value = pin;
-  el('confirmCode').value = pin.toLowerCase();
-  await el('make').onclick();
-  assert.match(alerts.at(-1), /do not match/);
   assert.equal(posts.length, 0);
-  el('confirmCode').value = pin;
   await Promise.all([el('make').onclick(), el('make').onclick()]);
   assert.equal(el('linkCode').value, '');
-  assert.equal(el('confirmCode').value, '');
   await wait(() => sessions.length === 1);
   assert.equal(posts.filter((m) => m.op === 'browser').length, 1);
   const raw = [...secrets.values()][0];
@@ -452,7 +459,7 @@ test('a code set in the link panel protects each connection and survives workspa
   );
   const host = sessions[0];
   host.onReady();
-  const answer = { type: 'pin', pin };
+  const answer = { type: 'pin', proof: pin };
   await host.onMessage(answer);
   assert.equal(frames.length, 0);
   host.onVerified();
@@ -460,12 +467,14 @@ test('a code set in the link panel protects each connection and survives workspa
   context.linkPanel();
   assert.equal(el('viewerControls').hidden, false);
   el('share').onclick();
-  await host.onMessage({ type: 'pin', pin: pin.toLowerCase() });
+  await host.onMessage({ type: 'pin', proof: pin.toLowerCase() });
   assert.match(frames.at(-1).error, /Incorrect/);
   const verifying = host.onMessage(answer);
   await host.onMessage(answer);
   assert.match(frames.at(-1).error, /progress/);
   host.onMessage({ type: 'input', text: 'denied' });
+  host.onMessage({ type: 'resize', claim: true, cols: 71, rows: 15 });
+  assert(!context.remote.viewport);
   context.remote.output('hidden');
   context.remote.resize();
   context.remote.appearance({ fontSize: 19 });
@@ -478,6 +487,17 @@ test('a code set in the link panel protects each connection and survives workspa
   assert.equal(frames.at(-1).type, 'screen');
   assert.equal(frames.at(-1).label, 'Ops · Compile');
   assert.equal(context.remote.active, true);
+  assert.equal(frames.at(-1).canResize, true);
+  host.onMessage({ type: 'resize', claim: true, cols: 71, rows: 15 });
+  assert.deepEqual({ ...context.remote.viewport }, { cols: 71, rows: 15 });
+  for (const cols of [0, 1, 2.3, NaN, '87', 1001]) host.onMessage({ type: 'resize', cols, rows: 10 });
+  assert.equal(context.remote.viewport.cols, 71);
+  context.takeLocalControl();
+  assert.equal(frames.at(-1).type, 'follow');
+  host.onMessage({ type: 'resize', cols: 96, rows: 28 });
+  assert(!context.remote.viewport);
+  host.onMessage({ type: 'resize', claim: true, cols: 81, rows: 21 });
+  assert.equal(context.remote.viewport.cols, 81);
   host.onMessage({ type: 'input', text: 'ok' });
   assert.deepEqual(input, ['ok']);
   const messages = JSON.stringify([posts, calls, context.config, alerts, frames]);
@@ -488,6 +508,7 @@ test('a code set in the link panel protects each connection and survives workspa
   await tick(5000);
   assert.equal(context.remote.active, false);
   assert.equal(context.remote.linked, true);
+  assert(!context.remote.viewport);
   host.onMessage({ type: 'input', text: 'after disconnect' });
   assert.deepEqual(input, ['ok']);
   auth.disconnectViewer = false;
@@ -515,15 +536,15 @@ test('five guesses across reconnects lock verification for one minute, including
   const first = sessions[0];
   first.onReady();
   first.onVerified();
-  for (let i = 0; i < 4; i++) await first.onMessage({ type: 'pin', pin: '654321' });
-  const last = first.onMessage({ type: 'pin', pin: '654321' });
+  for (let i = 0; i < 4; i++) await first.onMessage({ type: 'pin', proof: '654321' });
+  const last = first.onMessage({ type: 'pin', proof: '654321' });
   first.onClose();
   await tick(1500);
   const second = sessions[1];
   second.onReady();
   second.onVerified();
   await last;
-  await second.onMessage({ type: 'pin', pin });
+  await second.onMessage({ type: 'pin', proof: pin });
   assert.match(frames.at(-1).error, /Too many attempts/);
   second.onClose();
   await tick(1500);
@@ -537,7 +558,7 @@ test('five guesses across reconnects lock verification for one minute, including
   advance(25000);
   await tick(5000);
   advance(30000);
-  await third.onMessage({ type: 'pin', pin });
+  await third.onMessage({ type: 'pin', proof: pin });
   assert.equal(context.remote.active, true);
 });
 
@@ -549,7 +570,7 @@ test('disconnect, idle timeout and revoke prevent late verification from sharing
   const first = sessions[0];
   first.onReady();
   first.onVerified();
-  const check = first.onMessage({ type: 'pin', pin });
+  const check = first.onMessage({ type: 'pin', proof: pin });
   context.linkPanel();
   el('disconnectViewer').onclick();
   await tick(1500);
@@ -564,13 +585,13 @@ test('disconnect, idle timeout and revoke prevent late verification from sharing
     await tick(5000);
   }
   advance(15000);
-  await second.onMessage({ type: 'pin', pin });
+  await second.onMessage({ type: 'pin', proof: pin });
   assert.equal(context.remote.status, 'Reconnecting');
   await tick(1500);
   const third = sessions[2];
   third.onReady();
   third.onVerified();
-  const pending = third.onMessage({ type: 'pin', pin });
+  const pending = third.onMessage({ type: 'pin', proof: pin });
   context.remote.stop();
   await pending;
   assert.equal(context.remote, null);
@@ -582,7 +603,13 @@ test('malformed saved verifier cannot downgrade a protected link to an unprotect
   await wait(() => sessions.length);
   context.remote.suspend();
   const [key, raw] = [...secrets][0];
-  assert(!Object.hasOwn(JSON.parse(raw), 'pinVerifier'));
+  const { pinVerifier: oldPin, protectedSecret, ...fields } = JSON.parse(raw);
+  assert(oldPin);
+  secrets.set(key, JSON.stringify({ ...fields, secret: protectedSecret }));
+  await context.restoreWorkspaceLink();
+  assert.equal(context.remote, null);
+  assert.equal(sessions.length, 1);
+  assert.equal(secrets.size, 0);
   for (const pinVerifier of [null, false, '', 1, 'malformed', 'a'.repeat(66)]) {
     secrets.set(key, JSON.stringify({ ...JSON.parse(raw), pinVerifier }));
     await context.restoreWorkspaceLink();
@@ -607,7 +634,7 @@ test('browser handoff releases a stalled channel and preserves view-only code pr
   const host = sessions[1];
   host.onReady();
   host.onVerified();
-  await host.onMessage({ type: 'pin', pin });
+  await host.onMessage({ type: 'pin', proof: pin });
   assert.equal(frames.at(-1).type, 'screen');
   assert.equal(frames.at(-1).control, false);
   host.onMessage({ type: 'input', text: 'not allowed' });
@@ -622,7 +649,7 @@ test('a window authorizes once, gates membership on the code and routes only the
     window: 15,
     site: 'https://app.terminalprism.com/',
     control: true,
-    pinVerifier: await context.derivePinVerifier('ABC123'),
+    pinVerifier: await cryptoChannel.derivePinVerifier('ABC123'),
   });
   const win = { id: 15, share: { host: 30 }, name: 'Ops', active: 1, tabs: [1, 2] };
   const layout = {
@@ -645,7 +672,7 @@ test('a window authorizes once, gates membership on the code and routes only the
     frames.map((f) => f.type),
     ['pin'],
   );
-  await session.onMessage({ type: 'pin', pin: 'ABC123' });
+  await session.onMessage({ type: 'pin', proof: 'ABC123' });
   assert.equal(frames.at(-1).type, 'tabs');
   assert.equal(posts.at(-1).selected, 1);
   session.onMessage({ type: 'select', tab: 2 });
@@ -657,6 +684,16 @@ test('a window authorizes once, gates membership on the code and routes only the
   assert.equal(frames.at(-1).type, 'tabs');
   host.frame({ tab: 2, stream, frame: { type: 'screen', screen: 'Second' } });
   assert.equal(frames.at(-1).screen, 'Second');
+  assert.equal(frames.at(-1).canResize, true);
+  session.onMessage({ type: 'resize', tab: 2, stream, cols: 90, rows: 23, claim: true });
+  session.onMessage({ type: 'resize', tab: 2, stream, cols: 120, rows: 40 });
+  session.onMessage({ type: 'resize', tab: 2, stream: stream - 1, cols: 123, rows: 20 });
+  session.onMessage({ type: 'resize', tab: 2, stream, reset: true });
+  assert.deepEqual(posts.filter(m => m.op === 'shareResize'), [
+    { op: 'shareResize', tab: 2, stream, cols: 90, rows: 23, claim: true },
+    { op: 'shareResize', tab: 2, stream, cols: 120, rows: 40, claim: false },
+    { op: 'shareResize', tab: 2, stream, reset: true },
+  ]);
   session.onMessage({ type: 'input', tab: 2, stream, text: 'accepted' });
   session.onMessage({ type: 'input', tab: 2, stream: stream - 1, text: 'late' });
   win.tabs = [3, 2];
@@ -690,6 +727,7 @@ test('a tab approval cannot activate a window, and view-only window selection gr
       window: 15,
       site: 'https://app.terminalprism.com/',
       control: false,
+      pinVerifier: await cryptoChannel.derivePinVerifier('Look99'),
     });
     host.layout({
       windows: [{ id: 15, share: { host: 20 }, active: 1, tabs: [1, 2] }],
@@ -705,12 +743,46 @@ test('a tab approval cannot activate a window, and view-only window selection gr
     const session = sessions[0];
     session.onReady();
     session.onVerified();
+    await session.onMessage({ type: 'pin', proof: 'Look99' });
     session.onMessage({ type: 'select', tab: 2 });
     const stream = posts.at(-1).stream;
     host.frame({ tab: 2, stream, frame: { type: 'screen', screen: 'B' } });
     assert.equal(frames.at(-1).control, false);
     session.onMessage({ type: 'input', tab: 2, stream, text: 'ignored' });
-    assert(!posts.some((m) => m.op === 'shareInput'));
+    session.onMessage({ type: 'resize', tab: 2, stream, cols: 100, rows: 30 });
+    assert(!posts.some((m) => m.op === 'shareInput' || m.op === 'shareResize'));
     host.end();
   }
+});
+
+test('blank PIN blocks both sharing modes and a missing window verifier cannot start pairing', async () => {
+  const { context, el, posts, sessions, alerts } = harness(false);
+  for (const whole of [false, true]) {
+    context.linkPanel(whole);
+    el('linkCode').value = '';
+    await el('make').onclick();
+    assert.match(alerts.at(-1), /6–12/);
+    assert.equal(posts.length, 0);
+  }
+  Object.assign(context, { id: 20, state: null });
+  const host = context.createWindowHost({ window: 15, site: 'https://app.terminalprism.com/' });
+  host.layout({ windows: [{ id: 15, share: { host: 20 } }], settings: {} });
+  assert.equal(posts.at(-1).op, 'shareEnd');
+  assert.equal(sessions.length, 0);
+});
+
+test('a pending credential lookup keeps window sharing available and resumes requested tab setup', async () => {
+  const { context } = harness();
+  const restoring = context.restoreWorkspaceLink();
+  context.linkPanel();
+  assert.equal(context.openPanel, 'checkingLink');
+  context.manageWindowLink();
+  assert.equal(context.openPanel, 'windowSetup');
+  await restoring;
+  assert.equal(context.openPanel, 'windowSetup');
+  const again = context.restoreWorkspaceLink();
+  context.linkPanel();
+  assert.equal(context.openPanel, 'checkingLink');
+  await again;
+  assert.equal(context.openPanel, 'link');
 });

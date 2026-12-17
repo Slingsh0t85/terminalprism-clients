@@ -4,15 +4,15 @@ import re
 import sys
 
 
-def validate(value, key):
+def validate(value, key, *, reading=False):
     if not isinstance(value, str) or len(value.encode()) > 4096:
         raise ValueError
     record = json.loads(value)
     if not isinstance(record, dict) or record.get("key") != key or "pin" in record:
         raise ValueError
-    # A missing field is a legacy or PIN-free link. Never downgrade a corrupt verifier.
-    if "pinVerifier" in record:
-        verifier = record["pinVerifier"]
+    # Let the renderer retire legacy records on read. Never write a PIN-free link.
+    if not reading or "pinVerifier" in record:
+        verifier = record.get("pinVerifier")
         if not isinstance(verifier, str) or not re.fullmatch(r"[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}", verifier):
             raise ValueError
 
@@ -51,5 +51,5 @@ def credential(action, key, value):
         return "ok"
     if result is None:
         return ""
-    validate(result, key)
+    validate(result, key, reading=True)
     return result

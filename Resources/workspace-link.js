@@ -68,18 +68,17 @@ async function restoreWorkspaceLink() {
     workspaceKey = key;
     if (!raw) return;
     const record = JSON.parse(raw);
-    if ('protectedSecret' in record || 'pinVerifier' in record) {
-      record.secret = record.pinVerifier && !('secret' in record) ? record.protectedSecret : '';
-    }
+    // Legacy PIN-free approvals must be paired again before a shell can be shared.
+    if (!('pinVerifier' in record) && 'secret' in record)
+      toast('Saved remote access needs a PIN. Enable sharing again to set one.');
     if (
       record.key !== key ||
       !/^[\w-]{22}$/.test(record.room) ||
-      !/^[\w-]{43}$/.test(record.secret) ||
+      'secret' in record ||
+      !/^[\w-]{43}$/.test(record.protectedSecret) ||
       !/^[\w-]{43}$/.test(record.proof) ||
       'pin' in record ||
-      ('pinVerifier' in record &&
-        (typeof record.pinVerifier !== 'string' ||
-          !/^[\w-]{22}\.[\w-]{43}$/.test(record.pinVerifier))) ||
+      !PrismChannel.validVerifier(record.pinVerifier) ||
       typeof record.control !== 'boolean' ||
       !record.email ||
       !Number.isSafeInteger(record.expires) ||
@@ -88,6 +87,7 @@ async function restoreWorkspaceLink() {
       await workspaceVault('delete', key);
       return;
     }
+    record.secret = record.protectedSecret;
     await beginLink(new URL('https://app.terminalprism.com/'), record.control, key, record);
   } catch {
     workspaceKey = '';
@@ -95,5 +95,6 @@ async function restoreWorkspaceLink() {
     // The remote-access panel explains why persistence is unavailable.
   } finally {
     restoringLink = false;
+    if (typeof openPanel !== 'undefined' && openPanel === 'checkingLink') linkPanel();
   }
 }

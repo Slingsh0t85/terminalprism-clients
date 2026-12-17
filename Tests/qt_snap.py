@@ -1,8 +1,24 @@
 """Exercise the actual Qt widgets without starting a shell or a browser."""
+import json
 import unittest
-from PySide6.QtCore import QPoint
+from types import SimpleNamespace
+from unittest.mock import patch, Mock
+from PySide6.QtCore import QPoint, QSize
 from PySide6.QtWidgets import QApplication
-from Desktop.prism import Prism, Window
+from Desktop.prism import Bridge, Prism, Window, wallpaper_jpeg
+
+
+class ShareBridge(unittest.TestCase):
+    def test_only_window_host_can_forward_resize(self):
+        view = SimpleNamespace(key=9, is_host=True)
+        bridge = SimpleNamespace(parent=lambda: view)
+        resize = dict(op="shareResize", id=9, tab=1, stream=2, cols=137, rows=46, claim=True)
+        with patch("Desktop.prism.app", create=True) as app:
+            Bridge.post(bridge, json.dumps(resize))
+            Bridge.post(bridge, json.dumps(dict(resize, id=1)))
+            view.is_host = False
+            Bridge.post(bridge, json.dumps(resize))
+            app.send.assert_called_once_with(resize)
 
 
 class SnapHost(Prism):
@@ -16,6 +32,43 @@ class SnapWidgets(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = SnapHost()
+
+    def test_saved_window_and_wallpaper(self):
+        window = Window(6)
+        bounds = self.app.primaryScreen().availableGeometry()
+        saved = dict(layout="saved", windows=[dict(frame=dict(x=20, y=30, width=500, height=300))])
+        self.app.place_workspace(window, 0, saved, bounds, QSize(570, 345))
+        self.assertEqual(window.size(), QSize(570, 345))
+        window.show()
+        with patch("Desktop.prism.app", create=True) as app:
+            window.size_key = "WindowSize/example"
+            window.resize(601, 354)
+            self.app.processEvents()
+            app.sizes.setValue.assert_called_with(window.size_key, QSize(601, 354))
+        window.retiring = True
+        window.close()
+        self.assertTrue(wallpaper_jpeg("Resources/icon.png").startswith("/9j/"))
+
+    def test_restore_position_only_on_matching_desktop(self):
+        app = self.app
+        key = "WindowSize/example"
+        window = Window(8)
+        window.resize(510, 320)
+        window.show()
+        app.processEvents()
+        saved = {}
+        app.sizes = Mock(setValue=Mock(side_effect=saved.__setitem__), value=Mock(side_effect=saved.get))
+        with patch("Desktop.prism.app", app, create=True):
+            window.size_key = key
+            target = app.primaryScreen().availableGeometry().topLeft() + QPoint(42, 54)
+            window.move(target)
+            app.processEvents()
+            self.assertEqual(app.saved_position(key, window.size())[0], target)
+            with patch.object(app, "desktop_layout", return_value="different"):
+                self.assertIsNone(app.saved_position(key, window.size()))
+            self.assertIsNone(app.saved_position("WindowSize/another", window.size()))
+            window.retiring = True
+            window.close()
 
     def test_preview_and_drop(self):
         app = self.app

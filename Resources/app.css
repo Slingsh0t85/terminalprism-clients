@@ -16,7 +16,7 @@ body {
   margin: 0;
   height: 100%;
   overflow: hidden;
-  background: var(--bg);
+  background: transparent;
   color: var(--fg);
   font:
     13px -apple-system,
@@ -268,12 +268,6 @@ header button {
 .card:is(.link, .windowSetup) p {
   overflow-wrap: anywhere;
 }
-.card:is(.link, .windowSetup) .code-fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  margin-bottom: 12px;
-}
 .card:is(.link, .windowSetup) .link-actions {
   flex-wrap: wrap;
   gap: 7px;
@@ -281,6 +275,16 @@ header button {
 #screen {
   position: absolute;
   inset: 51px 6px 7px 14px;
+}
+#screen.remote-size {
+  overflow: hidden;
+  cursor: text;
+}
+#screen.remote-size .xterm {
+  transform-origin: top left;
+}
+#font[readonly] {
+  cursor: pointer;
 }
 .xterm {
   height: 100%;
@@ -310,8 +314,12 @@ body.dropping #drop {
   place-items: center;
   background: #05070c66;
 }
+/* Leave the terminal at its actual brightness while adjusting a profile. */
+#overlay:has(> .editor),
 #overlay.pop {
   background: transparent;
+}
+#overlay.pop {
   display: block;
 }
 .card {
@@ -418,7 +426,7 @@ footer {
   background: #cb3f55;
   color: white;
 }
-input:not([type='color'], [type='checkbox']),
+input:not([type='color'], [type='checkbox'], [type='range']),
 select {
   border-radius: 7px;
   min-width: 0;
@@ -443,6 +451,9 @@ label > select {
 .editor {
   width: min(688px, 96vw);
   padding: 0;
+}
+.editor #apply {
+  min-width: 70px;
 }
 .editor .heading {
   padding: 14px 19px;
@@ -602,7 +613,7 @@ code {
   margin: 12px 0;
 }
 #fontList {
-  height: min(48vh, 390px);
+  max-height: min(55vh, 390px);
   overflow: auto;
 }
 .font-choice {
@@ -628,4 +639,102 @@ code {
   position: sticky;
   bottom: 0;
   background: var(--bg);
+}
+
+/* xterm paints the theme on its root and scrolling layers. Keep all three
+   transparent so the backdrop shows through, preserving explicit ANSI cells. */
+#screen .xterm,
+#screen .xterm-viewport,
+#screen .xterm-scrollable-element {
+  background-color: transparent !important;
+}
+.backdrop {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background-color: var(--bg);
+}
+#backdrop {
+  top: 39px;
+}
+.backdrop[data-wallpaper-ready]::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  /* Dim the tint and image together, before applying background opacity. */
+  background-image: linear-gradient(var(--wallpaper-tint), var(--wallpaper-tint)), var(--wallpaper);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  filter: brightness(var(--brightness, 100%));
+}
+.sample {
+  position: relative;
+  overflow: hidden;
+  border-radius: 9px;
+  background: repeating-conic-gradient(#32343c 0% 25%, #515560 25% 50%) 0 0 / 16px 16px;
+}
+.sample .preview {
+  position: relative;
+}
+.theme-controls {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+.theme-controls [hidden] {
+  display: none;
+}
+.overlay-colors {
+  display: grid;
+  grid-template-columns: auto minmax(58px, 1fr) repeat(8, minmax(0, 0.55fr));
+  align-items: center;
+  gap: 5px;
+}
+.overlay-colors button {
+  padding: 0;
+  min-height: 21px;
+  border-radius: 5px;
+  background: var(--swatch);
+}
+.overlay-colors button:hover,
+.overlay-colors button[aria-pressed='true'] {
+  outline: 2px solid var(--fg);
+  outline-offset: 1px;
+}
+.theme-controls input[type='range'] {
+  margin: 0;
+  accent-color: var(--accent);
+}
+.theme-controls output {
+  width: 4ch;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.seeds {
+  display: grid;
+  grid-template-columns: repeat(10, minmax(0, 1fr));
+  gap: 5px;
+}
+.seeds button {
+  min-height: 23px;
+  padding: 0;
+  border: 1px solid var(--line);
+  background: var(--seed);
+}
+.seeds button::before {
+  content: '';
+  width: 45%;
+  height: 4px;
+  border-radius: 3px;
+  background: var(--ink);
+}
+.seeds button:hover,
+.seeds [aria-pressed='true'] {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+.editor aside .item {
+  padding-inline: 6px;
+  gap: 6px;
 }

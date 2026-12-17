@@ -1,29 +1,38 @@
 'use strict';
 let pairingInProgress = false;
-const validLinkCode = (code) => typeof code === 'string' && /^[A-Za-z0-9]{6,12}$/.test(code);
-async function derivePinVerifier(code, salt = crypto.getRandomValues(new Uint8Array(16))) {
-  if (!validLinkCode(code)) throw Error('Invalid access code');
-  const bytes = new TextEncoder().encode(code);
-  const key = await crypto.subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveBits']);
-  bytes.fill(0);
-  const digest = await crypto.subtle.deriveBits(
-    { name: 'PBKDF2', salt, iterations: 600000, hash: 'SHA-256' },
-    key,
-    256,
-  );
-  return PrismChannel.encode(salt) + '.' + PrismChannel.encode(new Uint8Array(digest));
+// One PTY can have two viewers (an individual link and a window link).
+// Only a deliberate takeover can displace the current size owner. This also
+// prevents in-flight resize packets from undoing a local takeover.
+let viewportOwner = null;
+function takeLocalControl() {
+  if (!viewportOwner) return;
+  const previous = viewportOwner;
+  viewportOwner = null;
+  previous.viewport = null;
+  previous.follow();
+  fit();
 }
-async function checkLinkCode(code, verifier) {
-  if (!validLinkCode(code)) return false;
-  const salt = atob(verifier.slice(0, 22).replaceAll('-', '+').replaceAll('_', '/'));
-  const actual = await derivePinVerifier(
-    code,
-    Uint8Array.from(salt, (c) => c.charCodeAt(0)),
-  );
-  let difference = 0;
-  for (let i = 0; i < actual.length; i++)
-    difference |= actual.charCodeAt(i) ^ verifier.charCodeAt(i);
-  return difference === 0;
+function setViewport(owner, message) {
+  if (message.reset === true) {
+    if (owner !== viewportOwner || !owner) return;
+    viewportOwner = null;
+    owner.viewport = null;
+  } else {
+    const { cols, rows } = message;
+    if (!Number.isInteger(cols) || cols < 2 || cols > 1000 ||
+        !Number.isInteger(rows) || rows < 1 || rows > 500) return;
+    if (viewportOwner !== owner) {
+      if (message.claim !== true) return;
+      const previous = viewportOwner;
+      viewportOwner = owner;
+      if (previous) {
+        previous.viewport = null;
+        previous.follow();
+      }
+    }
+    owner.viewport = { cols, rows };
+  }
+  fit();
 }
 function remoteAppearance(options = terminalOptions()) {
   const accent = typeof profile !== 'undefined' && profile?.accent;
@@ -34,9 +43,11 @@ function linkPanel(whole = false) {
   if (whole && win.share) return manageWindowLink();
   if (!whole && remote) return remote.panel();
   const parent = win.id;
-  if (pairingInProgress) return;
-  if (typeof restoringLink !== 'undefined' && restoringLink)
-    return toast('Checking saved remote access…');
+  // Restoring a tab's saved access never blocks a separate window link.
+  if (!whole && (pairingInProgress || (typeof restoringLink !== 'undefined' && restoringLink))) {
+    show('<h2>Share this tab</h2><p>Checking remote access…</p><footer><button data-cancel>Hide</button></footer>', 'checkingLink');
+    return;
+  }
   if (!whole && ended) return toast('This session has ended.');
   if (!crypto.subtle) return toast('Encryption is unavailable in this web view.');
   show(
@@ -48,12 +59,10 @@ function linkPanel(whole = false) {
         (win.share
           ? '<p>This tab also belongs to a shared window. Its separate link follows it if moved.</p>'
           : '')) +
-      '<p>Any browser signed in to the approving account can connect. Access lasts one hour by default.</p>' +
-      '<label>Permissions<select id="mode"><option value="read">View only</option><option value="control">View and control</option></select></label><br>' +
-      '<label><input type="checkbox" id="requireCode"> Require an access code on every connection</label>' +
-      '<div id="linkCodeFields" hidden><p>Choose 6–12 letters or digits. Uppercase and lowercase matter. Enter the same code each time you connect from a browser or phone.</p>' +
-      '<div class="code-fields"><label>Access code<input id="linkCode" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false"></label>' +
-      '<label>Confirm code<input id="confirmCode" type="password" autocomplete="new-password" autocapitalize="none" spellcheck="false"></label></div></div>' +
+      '<p>Remote access requires your account and a PIN. Access lasts one hour by default.</p>' +
+      '<label>Permissions<select id="mode"><option value="read">View only</option><option value="control">View and control</option></select></label>' +
+      '<p>Choose 6–12 letters or digits. Case matters. Enter this PIN once per browser connection.</p>' +
+      '<label>Session PIN<input id="linkCode" type="password" required minlength="6" maxlength="12" autocomplete="off" autocapitalize="none" spellcheck="false" data-1p-ignore="true" data-lpignore="true" data-bwignore="true"></label>' +
       (whole
         ? ''
         : workspaceKey
@@ -66,15 +75,9 @@ function linkPanel(whole = false) {
     whole ? 'windowSetup' : 'link',
   );
   $('site').value = config.site || 'https://app.terminalprism.com/';
-  $('requireCode').onchange = () => {
-    const enabled = $('requireCode').checked;
-    $('linkCodeFields').hidden = !enabled;
-    if (enabled) $('linkCode').focus();
-    else $('linkCode').value = $('confirmCode').value = '';
-  };
   const make = $('make');
   make.onclick = async () => {
-    if (make.disabled || pairingInProgress || (whole ? win.share : remote)) return;
+    if (make.disabled || (whole ? win.share : pairingInProgress || remote)) return;
     try {
       const site = PrismChannel.endpoint($('site').value, true);
       if (site.protocol !== 'https:') throw Error();
@@ -83,17 +86,13 @@ function linkPanel(whole = false) {
       if (key && site.origin !== 'https://app.terminalprism.com') {
         return toast('Remembered links require app.terminalprism.com.');
       }
-      let code = '';
-      if ($('requireCode').checked) {
-        code = $('linkCode').value;
-        if (!validLinkCode(code)) return toast('Use 6–12 characters from A–Z, a–z or 0–9.');
-        if (code !== $('confirmCode').value) return toast('The access codes do not match.');
-        $('linkCode').value = $('confirmCode').value = '';
-      }
+      const code = $('linkCode').value;
+      if (!PrismChannel.validPin(code)) return toast('Use 6–12 characters from A–Z, a–z or 0–9.');
+      $('linkCode').value = '';
       make.disabled = true;
       if (config.site !== site.href) post('save', { settings: { ...config, site: site.href } });
       if (whole) {
-        const pinVerifier = code ? await derivePinVerifier(code) : null;
+        const pinVerifier = await PrismChannel.derivePinVerifier(code);
         if (win.id !== parent || win.share || openPanel !== 'windowSetup' || $('make') !== make)
           return;
         hide();
@@ -110,17 +109,15 @@ async function beginLink(site, control, key = '', saved = null, source = null, c
   if (pairingInProgress || remote || ended) return;
   pairingInProgress = true;
   try {
-    const pinVerifier = saved
-      ? saved.pinVerifier
-      : code
-        ? await derivePinVerifier(code)
-        : undefined;
+    const pinVerifier = saved ? saved.pinVerifier : await PrismChannel.derivePinVerifier(code);
     await startLink(site, control, key, saved, source, pinVerifier);
   } finally {
     pairingInProgress = false;
+    if (openPanel === 'checkingLink' && !restoringLink) linkPanel();
   }
 }
 async function startLink(site, control, key, saved, source, pinVerifier, scope = null) {
+  if (!PrismChannel.validVerifier(pinVerifier)) throw Error('Session PIN required');
   const persistent = !!key;
   const room = saved?.room || PrismChannel.roomId(),
     secret = saved?.secret || PrismChannel.random(32),
@@ -191,6 +188,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
     if (stopped) return;
     stopped = true;
     active = false;
+    if (!scope) setViewport(remote, { reset: true });
     clearTimeout(timeout);
     clearTimeout(readyTimer);
     clearTimeout(pinTimer);
@@ -318,6 +316,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
     } else if (linked) post('linked', { value: true, active, email });
   }
   function update(next) {
+    if (!scope && next === 'reconnecting') setViewport(remote, { reset: true });
     stage = next;
     notify();
     if (scope) return;
@@ -328,6 +327,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
     // A browser handoff must also release a viewer stalled in the handshake.
     if (!approved(channel)) return false;
     active = false;
+    if (!scope) setViewport(remote, { reset: true });
     channel.stop('Viewer disconnected');
     toast('Viewer disconnected. Remote access stays enabled.');
     return true;
@@ -357,6 +357,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
           type: 'screen',
           ...size(),
           control,
+          canResize: control,
           screen,
           label,
           theme: appearance.theme,
@@ -371,7 +372,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
     function awaitingCode() {
       if (!pinDeadline || !approved(session)) return false;
       if (Date.now() < pinDeadline) return true;
-      session.stop('Access code timed out');
+      session.stop('PIN entry timed out');
       return false;
     }
     function prompt(error) {
@@ -380,26 +381,26 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
       if (seconds > 0) error = 'Too many attempts. Try again in ' + seconds + ' seconds.';
       session.send(error ? { type: 'pin', error } : { type: 'pin' });
     }
-    async function verifyCode(code) {
+    async function verifyCode(tag) {
       if (!awaitingCode()) return;
       if (Date.now() < lockedUntil) return prompt();
       if (checkingPin) return prompt('Another attempt is in progress. Try again shortly.');
       checkingPin = true;
       try {
-        const matches = await checkLinkCode(code, pinVerifier);
+        const matches = await session.acceptPin(tag);
         if (!matches) {
-          // Count guesses even if the viewer disconnected during derivation.
+          // Count guesses even if the viewer disconnected during verification.
           if (++failedPins >= 5) {
             lockedUntil = Date.now() + 60000;
             failedPins = 0;
           }
-          return prompt('Incorrect access code. Try again.');
+          return prompt('Incorrect PIN. Try again.');
         }
         if (!awaitingCode()) return;
         failedPins = 0;
         sendScreen();
       } catch {
-        if (approved(session)) session.stop('Could not verify access code');
+        if (approved(session)) session.stop('Could not verify PIN');
       } finally {
         checkingPin = false;
       }
@@ -408,6 +409,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
       role: 'host',
       room,
       secret,
+      pinVerifier,
       relay: auth.relay,
       protocol: auth.protocol,
       onReady() {
@@ -418,20 +420,21 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
       onVerified() {
         if (verified || !approved(session)) return;
         verified = true;
-        if (!pinVerifier) return sendScreen();
         update('pin');
         pinDeadline = Date.now() + 120000;
         pinTimer = setTimeout(() => {
-          if (pinDeadline && approved(session)) session.stop('Access code timed out');
+          if (pinDeadline && approved(session)) session.stop('PIN entry timed out');
         }, 120000);
         prompt();
       },
       onMessage(m) {
-        if (m?.type === 'pin') return verifyCode(m.pin);
+        if (m?.type === 'pin') return verifyCode(m.proof);
         if (scope) {
           if (active && approved(session) && m) scope.message(m, control);
           return;
         }
+        if (active && control && approved(session) && m?.type === 'resize')
+          return setViewport(remote, m);
         if (
           active &&
           control &&
@@ -494,7 +497,8 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
                 key,
                 room,
                 // Older builds must not resume a protected tab without checking its code.
-                ...(pinVerifier ? { protectedSecret: secret, pinVerifier } : { secret }),
+                protectedSecret: secret,
+                pinVerifier,
                 proof,
                 control,
                 email: auth.email,
@@ -537,7 +541,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
       pending: 'Waiting for approval',
       connecting: 'Linked · Connecting to relay…',
       waiting: 'Linked · Ready to connect',
-      pin: 'Waiting for viewer access code',
+      pin: 'Waiting for viewer PIN',
       live: 'Device connected',
       reconnecting: 'Reconnecting…',
     }[stage];
@@ -553,7 +557,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
     show(
       '<h2 id="linkHeading" aria-live="polite"></h2><p><strong id="linkName"></strong> · ' +
         (control ? 'View and control' : 'View only') +
-        (pinVerifier ? ' · Access code required' : '') +
+        ' · Session PIN required' +
         '</p>' +
         (win.share ? '<p>Window access remains active if you end this tab link.</p>' : '') +
         '<p id="linkAccount" hidden></p><p id="linkProblem" role="alert" hidden></p>' +
@@ -613,7 +617,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
     },
     get status() {
       if (stage === 'reconnecting') return 'Reconnecting';
-      if (stage === 'pin') return 'Waiting for viewer access code';
+      if (stage === 'pin') return 'Waiting for viewer PIN';
       return linked ? (active ? 'Device connected' : 'Linked') : 'Waiting for approval';
     },
     command(action) {
@@ -622,6 +626,7 @@ async function startLink(site, control, key, saved, source, pinVerifier, scope =
       if (action === 'stop') stop('Window sharing ended');
     },
     panel: display,
+    follow: () => send({ type: 'follow' }),
     output: (data) => send({ type: 'data', data }),
     resize: () => send({ type: 'size', ...size() }),
     appearance: (options) => send({ type: 'appearance', appearance: remoteAppearance(options) }),

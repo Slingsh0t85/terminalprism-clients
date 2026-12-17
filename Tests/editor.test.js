@@ -165,6 +165,7 @@ test('capture assigns fresh IDs, editing and reordering preserve tab identity an
   assert.equal(edited.id, first.id);
   const w = edited.windows[1];
   assert.equal(w.active, 1);
+  assert(w.id && w.id === first.windows[0].id && w.id !== edited.windows[0].id);
   assert.deepEqual(w.frame, frame);
   assert.equal(w.tabs[1].id, original.id);
   assert.equal(w.tabs[1].name, 'Renamed');

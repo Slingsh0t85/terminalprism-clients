@@ -42,8 +42,8 @@ function createWindowHost(request) {
       if (!started) {
         started = true;
         const verifier = request.pinVerifier;
-        if (verifier != null && !/^[\w-]{22}\.[\w-]{43}$/.test(verifier))
-          return post('shareEnd', { reason: 'Invalid window access code settings.' });
+        if (!PrismChannel.validVerifier(verifier))
+          return post('shareEnd', { reason: 'A window PIN is required.' });
         startLink(
           PrismChannel.endpoint(request.site, true),
           request.control,
@@ -81,6 +81,11 @@ function createWindowHost(request) {
     message(m, control) {
       if (!remote?.active || !win.tabs.includes(m.tab)) return;
       if (m.type === 'select') return select(m.tab);
+      if (control && ready && m.type === 'resize' && m.tab === selected && m.stream === stream) {
+        // Keep optional, undefined fields out of WebKit's native message.
+        const size = m.reset === true ? { reset: true } : { cols: m.cols, rows: m.rows, claim: m.claim === true };
+        return post('shareResize', { tab: selected, stream, ...size });
+      }
       if (
         control &&
         ready &&
@@ -103,12 +108,15 @@ function createWindowHost(request) {
         return;
       const f = m.frame;
       if (f.type === 'screen') ready = true;
-      if (!ready || !['screen', 'data', 'size', 'appearance', 'ended'].includes(f.type)) return;
+      if (!ready || !['screen', 'data', 'size', 'appearance', 'ended', 'follow'].includes(f.type)) return;
       send({
         ...f,
         tab: selected,
         stream,
-        ...(f.type === 'screen' ? { label: label(), control: request.control && !f.readOnly } : {}),
+        ...(f.type === 'screen' ? {
+          label: label(), control: request.control && !f.readOnly,
+          canResize: request.control && !f.readOnly,
+        } : {}),
       });
       if (f.type === 'ended' || f.readOnly) ready = false;
     },
@@ -121,6 +129,9 @@ function createWindowHost(request) {
 let windowFeed = null;
 function updateWindowFeed() {
   const share = win.share;
+  if (windowFeed && (!share?.active || share.selected !== id ||
+      share.host !== windowFeed.host || share.stream !== windowFeed.stream))
+    setViewport(windowFeed, { reset: true });
   if (!share?.active || share.selected !== id || !share.stream) {
     windowFeed = null;
     return;
@@ -130,6 +141,7 @@ function updateWindowFeed() {
     host: share.host,
     window: win.id,
     stream: share.stream,
+    follow: () => sendWindowFrame({ type: 'follow' }),
     ready: false,
   });
   term.write('', () => {
@@ -169,7 +181,7 @@ function manageWindowLink() {
       (share.email ? ' · ' + esc(share.email) : '') +
       '</p><p>All current and future tabs in this window · ' +
       (share.control ? 'View and control' : 'View only') +
-      (share.protected ? ' · Access code required' : '') +
+      ' · Session PIN required' +
       (share.expires
         ? '<br>' +
           (waiting ? 'Approve by ' : 'Access ends at ') +
@@ -177,7 +189,7 @@ function manageWindowLink() {
         : '') +
       '</p>' +
       (waiting ? '<button id="again" class="secondary">Open browser again</button>' : '') +
-      (share.active || share.status === 'Waiting for viewer access code'
+      (share.active || share.status === 'Waiting for viewer PIN'
         ? '<button id="disconnectWindow" class="secondary">Disconnect viewer</button>'
         : '') +
       '<footer><button data-cancel>Hide</button><button class="danger fill" id="stopWindow">' +

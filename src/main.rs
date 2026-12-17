@@ -1,3 +1,4 @@
+mod background;
 mod launch;
 mod share;
 mod workspace;
@@ -47,12 +48,24 @@ struct Tab {
     workspace: Value,
     #[serde(skip)]
     spec: Value,
-    #[serde(skip)]
+    #[serde(rename = "sshHost", serialize_with = "serialize_ssh_host")]
     launch: Launch,
     #[serde(skip)]
     cwd: PathBuf,
     #[serde(skip)]
     process: Option<Process>,
+}
+
+// Suggest the original SSH destination even after a title change or workspace edit.
+// Never send a command launch to the renderer as a paste destination.
+fn serialize_ssh_host<S: serde::Serializer>(
+    launch: &Launch,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match launch {
+        Launch::Ssh { host, .. } => serializer.serialize_str(host),
+        _ => serializer.serialize_none(),
+    }
 }
 
 struct Process {
@@ -290,6 +303,10 @@ impl App {
             let result = match op {
                 "save" | "saveWorkspaces" => Some(self.save_settings(&m)),
                 "launchWorkspace" => Some(self.launch_workspace(m["key"].as_str().unwrap_or(""))),
+                "background" => {
+                    self.load_image(id, m["key"].as_str().unwrap_or(""));
+                    return;
+                }
                 "captureWorkspace" => {
                     self.snapshot(id, &m["frames"]);
                     return;

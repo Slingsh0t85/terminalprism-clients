@@ -35,10 +35,18 @@ jobs:
       - if: runner.os == 'macOS'
         run: |
           ./Scripts/build-mac.sh
+          swiftc Sources/TabPresentation.swift Tests/TabPresentationCheck.swift -o .build/tab-presentation-check
+          .build/tab-presentation-check
+          swiftc Sources/ImagePaste.swift Tests/ImagePasteCheck.swift -o .build/image-paste-check
+          .build/image-paste-check
+          swiftc Sources/ShareBridge.swift Tests/ShareBridgeCheck.swift -o .build/share-bridge-check
+          .build/share-bridge-check
           swiftc Sources/WorkspaceVault.swift Tests/VaultCheck.swift -o .build/vault-check
           .build/vault-check
           swiftc Sources/WindowSnap.swift Tests/SnapCheck.swift -o .build/snap-check
           .build/snap-check
+          swiftc Sources/WindowPlacement.swift Tests/PlacementCheck.swift -o .build/placement-check
+          .build/placement-check
       - if: runner.os != 'macOS'
         run: python -m pip install -r Desktop/requirements.txt
       - if: runner.os != 'macOS'

@@ -168,6 +168,52 @@ const PrismChannel = (() => {
     new DataView(bytes.buffer).setBigUint64(4, BigInt(n));
     return bytes;
   }
+  const validPin = (value) => typeof value === 'string' && /^[A-Za-z0-9]{6,12}$/.test(value);
+  function validVerifier(value) {
+    if (typeof value !== 'string' || !/^[\w-]{22}\.[\w-]{43}$/.test(value)) return false;
+    return value.split('.').every((part) => encode(decode(part)) === part);
+  }
+  async function derivePinVerifier(pin, salt = random(16)) {
+    check(validPin(pin));
+    const bytes = enc.encode(pin);
+    const key = await crypto.subtle.importKey('raw', bytes, 'PBKDF2', false, ['deriveBits']);
+    bytes.fill(0);
+    const digest = await crypto.subtle.deriveBits(
+      { name: 'PBKDF2', salt: unlockBytes(salt, 16), iterations: 600000, hash: 'SHA-256' },
+      key,
+      256,
+    );
+    return salt + '.' + encode(new Uint8Array(digest));
+  }
+  async function trafficKeys(material, host) {
+    const aes = (n, usage) =>
+      crypto.subtle.importKey('raw', material.slice(n, n + 32), 'AES-GCM', false, [usage]);
+    const send = await aes(host ? 0 : 32, 'encrypt'),
+      recv = await aes(host ? 32 : 0, 'decrypt');
+    let tx = 0,
+      rx = 0;
+    return {
+      async seal(msg) {
+        const data = enc.encode(JSON.stringify(msg));
+        check(data.length <= 524288);
+        return encode(
+          new Uint8Array(
+            await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv(tx++) }, send, data),
+          ),
+        );
+      },
+      async open(packet) {
+        check(typeof packet === 'string' && packet.length < 710000);
+        const result = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: iv(rx) },
+          recv,
+          decode(packet),
+        );
+        rx++;
+        return JSON.parse(dec.decode(result));
+      },
+    };
+  }
   async function keys(secret, room, role) {
     const curve = { name: 'ECDH', namedCurve: 'P-256' };
     const pair = await crypto.subtle.generateKey(curve, false, ['deriveBits']);
@@ -186,36 +232,58 @@ const PrismChannel = (() => {
       const bits = await crypto.subtle.deriveBits(
         { name: 'HKDF', hash: 'SHA-256', salt: decode(secret), info: enc.encode(transcript) },
         seed,
-        544,
+        800, // Two handshake keys, a display code, and 32 independent bytes for PIN binding.
       );
       const material = new Uint8Array(bits);
       const code = new DataView(bits).getUint32(64).toString(16).padStart(8, '0').toUpperCase();
-      const aes = (n, usage) =>
-        crypto.subtle.importKey('raw', material.slice(n, n + 32), 'AES-GCM', false, [usage]);
-      const send = await aes(host ? 0 : 32, 'encrypt'),
-        recv = await aes(host ? 32 : 0, 'decrypt');
-      let tx = 0,
-        rx = 0;
       return {
+        ...(await trafficKeys(material, host)),
         code: code.slice(0, 4) + ' ' + code.slice(4),
-        async seal(msg) {
-          const data = enc.encode(JSON.stringify(msg));
-          check(data.length <= 524288);
-          return encode(
-            new Uint8Array(
-              await crypto.subtle.encrypt({ name: 'AES-GCM', iv: iv(tx++) }, send, data),
-            ),
+        async withPin(verifier) {
+          check(validVerifier(verifier));
+          // The final keys depend on BOTH the fresh invitation-authenticated ECDH
+          // exchange and the salted PIN. Never use the low-entropy PIN on its own.
+          const input = new Uint8Array(64);
+          input.set(material.subarray(68));
+          input.set(decode(verifier.slice(23)), 32);
+          const root = await crypto.subtle.importKey('raw', input, 'HKDF', false, ['deriveBits']);
+          input.fill(0);
+          const bits = await crypto.subtle.deriveBits(
+            {
+              name: 'HKDF',
+              hash: 'SHA-256',
+              salt: decode(verifier.slice(0, 22)),
+              info: enc.encode('Prism PIN v1.' + transcript),
+            },
+            root,
+            768,
           );
-        },
-        async open(packet) {
-          check(typeof packet === 'string' && packet.length < 710000);
-          const result = await crypto.subtle.decrypt(
-            { name: 'AES-GCM', iv: iv(rx) },
-            recv,
-            decode(packet),
+          const bytes = new Uint8Array(bits);
+          const mac = await crypto.subtle.importKey(
+            'raw',
+            bytes.subarray(64),
+            { name: 'HMAC', hash: 'SHA-256' },
+            false,
+            ['sign', 'verify'],
           );
-          rx++;
-          return JSON.parse(dec.decode(result));
+          const traffic = await trafficKeys(bytes, host);
+          bytes.fill(0);
+          return {
+            ...traffic,
+            async proof() {
+              const tag = await crypto.subtle.sign('HMAC', mac, enc.encode(role));
+              return encode(new Uint8Array(tag));
+            },
+            async verify(tag) {
+              if (typeof tag !== 'string' || !/^[\w-]{43}$/.test(tag)) return false;
+              return crypto.subtle.verify(
+                'HMAC',
+                mac,
+                decode(tag),
+                enc.encode(host ? 'viewer' : 'host'),
+              );
+            },
+          };
         },
       };
     }
@@ -227,6 +295,7 @@ const PrismChannel = (() => {
     secret,
     relay,
     protocol,
+    pinVerifier,
     onReady,
     onVerified,
     onMessage,
@@ -235,18 +304,23 @@ const PrismChannel = (() => {
     check(
       ['host', 'viewer'].includes(role) && /^[\w-]{22}$/.test(room) && /^[\w-]{43}$/.test(secret),
     );
+    const host = role === 'host';
+    check(host ? validVerifier(pinVerifier) : pinVerifier === undefined);
     const url = endpoint(relay);
     url.pathname = '/v1/' + role + '/' + room;
     const ws = protocol ? new WebSocket(url.href, protocol) : new WebSocket(url.href);
     let closed = false,
       verified = false,
+      authenticated = false,
+      salt,
+      candidate,
+      deriving = false,
       cipher,
       sendQ = Promise.resolve(),
       recvQ = Promise.resolve(),
       queued = 0,
       inbound = 0;
-    const host = role === 'host',
-      pair = keys(secret, room, role);
+    const pair = keys(secret, room, role);
     const expires = Date.now() + 3600000;
     const timer = setInterval(() => {
       if (Date.now() >= expires) stop('Link expired');
@@ -270,15 +344,45 @@ const PrismChannel = (() => {
       check(ws.readyState === 1 && ws.bufferedAmount < 2097152);
       ws.send(s);
     }
-    function send(m) {
+    // Capture the cipher now. The final handshake message can still be queued
+    // when the first terminal frame is submitted under the new traffic keys.
+    function queue(m) {
+      const current = cipher;
       if (closed || !cipher) return;
       if (++queued > 128) return stop('Connection too slow');
       sendQ = sendQ
         .then(async () => {
-          if (!closed) write(await cipher.seal(m));
+          if (!closed) write(await current.seal(m));
           queued--;
         })
         .catch(fail);
+    }
+    function send(m) {
+      if (authenticated) queue(m);
+      else if (host && verified && m.type === 'pin')
+        queue({ type: 'pin', salt: pinVerifier.slice(0, 22), error: m.error });
+    }
+    async function submitPin(pin) {
+      check(!closed && !host && verified && !authenticated && salt && !candidate);
+      deriving = true;
+      const challenge = salt;
+      salt = null;
+      const verifier = await derivePinVerifier(pin, challenge);
+      if (closed) return;
+      candidate = await cipher.withPin(verifier);
+      queue({ type: 'pin', proof: await candidate.proof() });
+      deriving = false;
+    }
+    async function acceptPin(proof) {
+      check(host && verified && !authenticated);
+      const next = await cipher.withPin(pinVerifier);
+      if (!(await next.verify(proof)) || closed) return false;
+      const reply = await next.proof();
+      if (closed) return false;
+      queue({ type: 'pinAccepted', proof: reply });
+      cipher = next;
+      authenticated = true;
+      return true;
     }
     async function receive(data) {
       if (closed) return;
@@ -287,15 +391,36 @@ const PrismChannel = (() => {
         const local = await pair;
         cipher = await local.agree(data);
         if (host) write(local.pub);
-        send({ proof: role });
+        // A legacy peer must reject this proof before it can start sending frames.
+        queue({ proof: role + '-pin-v1' });
       } else {
         const m = await cipher.open(data);
         if (closed) return;
         if (!verified) {
-          check(m.proof === (host ? 'viewer' : 'host'));
+          const peer = host ? 'viewer' : 'host';
+          if (m.proof === peer)
+            return stop('Update Prism and refresh the web viewer to use PIN access.');
+          check(m.proof === peer + '-pin-v1');
           verified = true;
           onVerified(cipher.code);
-        } else onMessage(m);
+        } else if (authenticated) {
+          check(m.type !== 'pin' && m.type !== 'pinAccepted');
+          await onMessage(m);
+        } else if (host) {
+          check(m.type === 'pin' && !('pin' in m));
+          await onMessage({ type: 'pin', proof: m.proof });
+        } else if (m.type === 'pin') {
+          check(!deriving);
+          unlockBytes(m.salt, 16);
+          salt = m.salt;
+          candidate = null;
+          onMessage({ type: 'pin', error: m.error });
+        } else {
+          check(m.type === 'pinAccepted' && candidate && (await candidate.verify(m.proof)));
+          cipher = candidate;
+          candidate = null;
+          authenticated = true;
+        }
       }
     }
     ws.onopen = async () => {
@@ -316,10 +441,13 @@ const PrismChannel = (() => {
     };
     ws.onclose = () => stop('The other device disconnected or the link expired');
     ws.onerror = () => stop('Could not connect to the relay');
-    return { send, stop };
+    return { send, stop, ...(host ? { acceptPin } : { submitPin }) };
   }
   return {
     keys,
+    validPin,
+    validVerifier,
+    derivePinVerifier,
     connect,
     endpoint,
     random,

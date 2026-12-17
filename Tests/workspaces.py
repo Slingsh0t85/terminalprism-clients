@@ -78,6 +78,7 @@ def launched(layout, original=None):
         windows = windows[1:]
     assert [w["name"] for w in windows] == ["Development", "Monitoring"]
     assert layout["placement"]["layout"] == "tile"
+    assert len({w["sizeKey"] for w in layout["placement"]["windows"]}) == 2
     assert [w["id"] for w in layout["placement"]["windows"]] == [w["id"] for w in windows]
     build, = windows[0]["tabs"]
     notes, metrics = windows[1]["tabs"]
@@ -87,6 +88,7 @@ def launched(layout, original=None):
     assert [t["name"] for t in tabs] == ["Build", "Notes", "Metrics"]
     assert [t["profile"] for t in tabs] == ["work", "slate", "work"]
     assert [t["workspace"]["tab"] for t in tabs] == ["build", "notes", "metrics"]
+    assert [t["sshHost"] for t in tabs] == [host, None, host]
     assert all(not t["linked"] for t in tabs)
     return build, notes, metrics
 
@@ -173,6 +175,8 @@ while read -r line; do :; done
         core.send("launchWorkspace", source, key="morning")
         repeat = core.expect("layout")
         assert len(repeat["windows"]) == 5
+        assert [w["sizeKey"] for w in repeat["placement"]["windows"]] == [
+            w["sizeKey"] for w in started["placement"]["windows"]]
         for window in repeat["windows"][-2:]:
             for tab in window["tabs"]:
                 assert not repeat["tabs"][str(tab)].get("workspace")
@@ -206,3 +210,36 @@ while read -r line; do :; done
         source = ordinary(core.expect("layout"))
         assert "startup" in core.expect("error", source)["text"].lower()
     print("PASS workspace SSH, tmux, commands, profiles, capture, plain +, startup and atomic launch")
+
+# Clones share the local file until the last reference is removed. Neither
+# the image bytes nor a path should be broadcast as part of settings.
+with tempfile.TemporaryDirectory() as tmp:
+    key = "12e45678-1234-1234-1234-1234567890ab"
+    jpeg = base64.b64encode(b"\xff\xd8\xfftest\xff\xd9").decode()
+    prefs = dict(default="one", profiles=[dict(id="one", image=key), dict(id="two", image=key)])
+    with Core(tmp) as core:
+        tab = ordinary(core.expect("layout"))
+        core.send("save", tab, settings=prefs, images={key: jpeg})
+        result = core.expect("layout")
+        assert result["settings"] == prefs and jpeg not in json.dumps(result)
+    with Core(tmp) as core:
+        tab = ordinary(core.expect("layout"))
+        prefs["profiles"][0].pop("image")
+        core.send("save", tab, settings=prefs)
+        core.expect("layout")
+        core.send("background", tab, key=key)
+        assert core.expect("background", tab)["data"] == jpeg
+        core.send("background", tab, key="../profiles.json")
+        assert core.expect("background", tab)["data"] is None
+        prefs["profiles"][1].pop("image")
+        core.send("save", tab, settings=prefs)
+        core.expect("layout")
+        assert not list(Path(tmp).rglob("*.jpg"))
+        # A partial settings save must never leave an unreferenced image.
+        settings_path = next(Path(tmp).rglob("profiles.json"))
+        settings_path.with_suffix(".tmp").mkdir()
+        prefs["profiles"][0]["image"] = key
+        core.send("save", tab, settings=prefs, images={key: jpeg})
+        assert "Could not save settings" in core.expect("error", tab)["text"]
+        assert not list(Path(tmp).rglob("*.jpg"))
+    print("PASS local wallpaper persistence, clone, isolation, rollback and removal")

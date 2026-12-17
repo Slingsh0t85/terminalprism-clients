@@ -1,6 +1,17 @@
 // Window links have their own renderer and live only as long as the window.
 // The core checks membership again at delivery time, including for queued input.
 use super::*;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+fn valid_verifier(value: &Value) -> bool {
+    let Some((salt, digest)) = value.as_str().and_then(|s| s.split_once('.')) else {
+        return false;
+    };
+    salt.len() == 22
+        && digest.len() == 43
+        && URL_SAFE_NO_PAD.decode(salt).is_ok()
+        && URL_SAFE_NO_PAD.decode(digest).is_ok()
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,7 +53,7 @@ impl App {
             return;
         };
         if op == "shareStart" {
-            if w.share.is_some() {
+            if w.share.is_some() || !valid_verifier(&m["pinVerifier"]) {
                 return;
             }
             let host = self.next;
@@ -51,7 +62,7 @@ impl App {
             w.share = Some(Share {
                 host,
                 control,
-                protected: !m["pinVerifier"].is_null(),
+                protected: true,
                 linked: false,
                 email: String::new(),
                 status: "Waiting for approval".into(),
@@ -122,12 +133,17 @@ impl App {
                     json!({"event":"shareFrame","id":s.host,"tab":id,"stream":s.stream,"frame":m["frame"]}),
                 );
             }
-            "shareInput"
+            "shareResize" | "shareInput"
                 if s.control
                     && s.matches(m["tab"].as_u64().unwrap_or(0), m)
                     && w.tabs.contains(&s.selected) =>
             {
-                if let (Some(text), Some(process)) = (
+                if op == "shareResize" {
+                    // The tab renderer must resize xterm together with its PTY.
+                    emit(json!({"event":"shareResize","id":s.selected,"host":id,
+                        "stream":s.stream,"cols":m["cols"],"rows":m["rows"],
+                        "reset":m["reset"],"claim":m["claim"]}));
+                } else if let (Some(text), Some(process)) = (
                     m["text"].as_str(),
                     self.tabs.get(&s.selected).and_then(|t| t.process.as_ref()),
                 ) {

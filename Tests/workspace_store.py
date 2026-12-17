@@ -10,15 +10,19 @@ class WorkspaceCredentials(unittest.TestCase):
     verifier = "_" * 22 + "." + "-" * 43
 
     @patch("Desktop.workspace_store.backend")
-    def test_optional_verifier_round_trip(self, backend):
+    def test_verifier_required_for_new_writes(self, backend):
         store = backend.return_value
-        for extra in ({}, {"pinVerifier": self.verifier}):
-            value = json.dumps({"key": self.key, **extra})
-            self.assertEqual(credential("put", self.key, value), "ok")
-            store.set_password.assert_called_with(
-                "app.prismterm.desktop.workspace.v1." + self.key, self.key, value)
-            store.get_password.return_value = value
-            self.assertEqual(credential("get", self.key, None), value)
+        legacy = json.dumps({"key": self.key})
+        with self.assertRaises(ValueError):
+            credential("put", self.key, legacy)
+        store.get_password.return_value = legacy
+        self.assertEqual(credential("get", self.key, None), legacy)
+        value = json.dumps({"key": self.key, "pinVerifier": self.verifier})
+        self.assertEqual(credential("put", self.key, value), "ok")
+        store.set_password.assert_called_with(
+            "app.prismterm.desktop.workspace.v1." + self.key, self.key, value)
+        store.get_password.return_value = value
+        self.assertEqual(credential("get", self.key, None), value)
         store.get_password.return_value = None
         self.assertEqual(credential("get", self.key, None), "")
 

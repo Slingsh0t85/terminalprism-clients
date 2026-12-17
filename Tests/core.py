@@ -63,8 +63,9 @@ with tempfile.TemporaryDirectory() as home:
         send('size',rows=41,cols=101)
         run(1,'echo "$PRISM_TEST" && stty size','41 101')
         assert 'alive' in out[1]
-        send('save',settings={'default':'work','profiles':[{'id':'work'}]})
+        send('save',keepOpen=True,settings={'default':'work','profiles':[{'id':'work'}]})
         assert layout()['tabs']['1']['profile']=='work'
+        assert wait(lambda m:m['event']=='profilesApplied')['id']==1
         send('new',0,window=True)
         result=layout()
         assert result['tabs'][str(result['focus'])]['profile']=='work'
@@ -79,13 +80,29 @@ with tempfile.TemporaryDirectory() as home:
         assert wait(lambda m:m['event']=='action')['action']=='link'
         send('linked',child,value=True,active=True,email='tab@example.com')
         assert layout()['tabs'][str(child)]['viewer']
-        send('shareStart',1,window=wid,control=True,pinVerifier='private')
-        host=wait(lambda m:m['event']=='shareHost')['id']
+        send('shareStart',1,window=wid,control=True)
+        send('shareStart',1,window=wid,control=True,pinVerifier='bad')
+        verifier='A'*22+'.'+'B'*42+'A'
+        send('shareStart',1,window=wid,control=True,pinVerifier=verifier)
+        request=wait(lambda m:m['event']=='shareHost')
+        assert request['pinVerifier']==verifier
+        host=request['id']
         start=layout()
-        assert 'private' not in json.dumps(start)
+        assert verifier not in json.dumps(start)
         assert start['windows'][0]['share']['protected']
         send('shareState',host,linked=True,active=True,selected=child,stream=1,email='viewer@example.com')
         assert layout()['windows'][0]['share']['selected']==child
+        send('shareResize',host,tab=child,stream=0,cols=42,rows=20)
+        # The same shell follows portrait, keyboard open, rotation and keyboard closed.
+        for index,(cols,rows) in enumerate([(41,38),(41,16),(93,7),(93,17)]):
+            send('shareResize',host,tab=child,stream=1,cols=cols,rows=rows,claim=index==0)
+            resize=wait(lambda m:m['event']=='shareResize')
+            assert (resize['id'],resize['stream'],resize['host'],resize['cols'],resize['rows'])==(child,1,host,cols,rows)
+            assert resize['claim'] is (index==0)
+            send('size',child,cols=resize['cols'],rows=resize['rows'])
+            run(child,'stty size',f'{rows} {cols}')
+        send('shareResize',host,tab=child,stream=1,reset=True)
+        assert wait(lambda m:m['event']=='shareResize')['reset'] is True
         send('shareInput',host,tab=child,stream=1,text='export FROM_WINDOW=permitted\r')
         run(child,'echo "check-$FROM_WINDOW"','check-permitted')
         send('shareFrame',1,window=wid,host=host,stream=1,frame={'type':'wrong'})
